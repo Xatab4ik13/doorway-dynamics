@@ -10,4 +10,5 @@ Move to Yandex (primary) with Timeweb as standby — switched 04.12.2026.
 - [ ] Point the backend deploy workflow (GitHub secrets) at the Yandex VM.
 - [ ] User rotates the secrets that were pasted in chat.
 - [ ] Switch off the Timeweb App once the standby copy of the site exists.
-- [ ] "Load only what is visible": calendar by month, admin dashboard without the 1000-request fetch.
+- [ ] Deploy "load only what is visible" (code done 04.12.2026) to Yandex: git pull, restart backend, rebuild site; user checks calendar and dashboards.
+- [ ] Optional next: ManagerAssign, ManagerFiles and AvailabilityPage still load up to 1000 requests.

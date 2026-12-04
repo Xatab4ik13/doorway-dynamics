@@ -195,7 +195,9 @@ const DashboardSkeleton = () => (
 const AdminDashboard = () => {
   const isMobile = useIsMobile();
   const { user } = useAuth();
-  const { requests, loading: reqLoading } = useRequests();
+  // Грузим только то, что показываем: шесть последних заявок и кандидатов в «Незакрытые заказы»
+  const { requests, loading: reqLoading } = useRequests(undefined, { limit: 6 });
+  const { requests: overdueCandidates } = useRequests("quick=overdue", { pollMs: 60000 });
   const navigate = useNavigate();
 
   const [stats, setStats] = useState<DashboardStats | null>(null);
@@ -293,7 +295,7 @@ const AdminDashboard = () => {
           ))}
         </div>
 
-        <OverdueRequestsCard requests={requests} onOpen={(r) => navigate(`/admin/requests?search=${encodeURIComponent(r.number)}`)} />
+        <OverdueRequestsCard requests={overdueCandidates} onOpen={(r) => navigate(`/admin/requests?search=${encodeURIComponent(r.number)}`)} />
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           {/* Weekly chart */}

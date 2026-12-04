@@ -252,8 +252,13 @@ const InstallationCalendar = ({ cityFilter, basePath, viewerRole = "admin" }: In
   }, [currentMonth]);
   const [selectedDate, setSelectedDate] = useState<Date | null>(null);
   const [detailRequest, setDetailRequest] = useState<ApiRequest | null>(null);
-  // scheduled=1 — забираем только заявки с датой, иначе старые не попадают в лимит 1000
-  const { requests, loading, updateRequest, fetchRequests } = useRequests("scheduled=1");
+  // Грузим только видимый период: текущий месяц и по одному соседнему (листание без пустого экрана)
+  const calendarQuery = useMemo(() => {
+    const from = format(startOfMonth(subMonths(currentMonth, 1)), "yyyy-MM-dd");
+    const to = format(endOfMonth(addMonths(currentMonth, 1)), "yyyy-MM-dd");
+    return `scheduled=1&scheduled_from=${from}&scheduled_to=${to}`;
+  }, [currentMonth]);
+  const { requests, loading, updateRequest, fetchRequests } = useRequests(calendarQuery);
   const canDoorium = viewerRole === "admin" || viewerRole === "manager";
   const handleDoorium = useCallback(async (r: ApiRequest) => {
     const linked = !!r.external_id && r.external_system === "doorium";

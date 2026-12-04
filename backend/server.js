@@ -631,6 +631,10 @@ app.get('/api/requests', auth, async (req, res) => {
 
     // Календарь: только заявки с назначенной датой (иначе старые заявки не влезают в лимит)
     if (req.query.scheduled === '1') conds.push(`agreed_date IS NOT NULL`);
+    // Календарь грузит только видимый период, а не всю историю
+    const isoDay = /^\d{4}-\d{2}-\d{2}$/;
+    if (isoDay.test(req.query.scheduled_from || '')) { conds.push(`agreed_date::date >= $${idx++}::date`); params.push(req.query.scheduled_from); }
+    if (isoDay.test(req.query.scheduled_to || '')) { conds.push(`agreed_date::date <= $${idx++}::date`); params.push(req.query.scheduled_to); }
 
     if (quick === 'new') conds.push(`status = 'new'`);
     else if (quick === 'in_progress') conds.push(`status NOT IN ('new','closed','cancelled')`);
@@ -639,6 +643,8 @@ app.get('/api/requests', auth, async (req, res) => {
     else if (quick === 'work') conds.push(`status IN ('measurer_assigned','installer_assigned','date_agreed','installation_rescheduled')`);
     else if (quick === 'done') conds.push(`status IN ('closed','measurement_done')`);
     else if (quick === 'reclamation_open') conds.push(`type = 'reclamation' AND status NOT IN ('closed','cancelled','client_refused')`);
+    // Кандидаты в «Незакрытые заказы»: с запасом в сутки, точное правило «более 5 дней» считает клиент
+    else if (quick === 'overdue') conds.push(`type IN ('installation','reclamation') AND status NOT IN ('closed','cancelled','pending','client_refused') AND COALESCE(agreed_date::timestamptz, created_at) < now() - interval '4 days'`);
 
     const where = conds.length ? 'WHERE ' + conds.join(' AND ') : '';
     const baseWhere = baseConds.length ? 'WHERE ' + baseConds.join(' AND ') : '';

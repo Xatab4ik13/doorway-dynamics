@@ -59,9 +59,12 @@ const POLL_INTERVAL = 10000; // 10 seconds
 const FULL_FETCH_LIMIT = 1000;
 
 /** actionsOnly: только действия (создать/изменить/удалить) без фоновой загрузки всего списка */
-export function useRequests(extraQuery?: string, opts: { actionsOnly?: boolean; pollMs?: number } = {}) {
+export function useRequests(extraQuery?: string, opts: { actionsOnly?: boolean; pollMs?: number; limit?: number } = {}) {
   const actionsOnly = !!opts.actionsOnly;
   const pollMs = opts.pollMs ?? POLL_INTERVAL;
+  const fetchLimit = opts.limit ?? FULL_FETCH_LIMIT;
+  const loadedOnceRef = useRef(false);
+  const seqRef = useRef(0);
   const [requests, setRequests] = useState<ApiRequest[]>([]);
   const [loading, setLoading] = useState(!actionsOnly);
   const prevCountRef = useRef<number | null>(null);
@@ -71,8 +74,11 @@ export function useRequests(extraQuery?: string, opts: { actionsOnly?: boolean; 
   const fetchRequests = useCallback(async (silent = false) => {
     try {
       if (!silent) setLoading(true);
-      const response = await api<ApiRequest[] | { data: ApiRequest[] }>(`/api/requests?page=1&limit=${FULL_FETCH_LIMIT}${extraQuery ? `&${extraQuery}` : ""}`, { auth: true });
+      const seq = ++seqRef.current;
+      const response = await api<ApiRequest[] | { data: ApiRequest[] }>(`/api/requests?page=1&limit=${fetchLimit}${extraQuery ? `&${extraQuery}` : ""}`, { auth: true });
       const data = Array.isArray(response) ? response : response.data;
+      // Ответ на устаревший запрос (уже листнули дальше) не должен затирать свежие данные
+      if (seq !== seqRef.current) return;
       
       // Notify about new requests
       if (prevCountRef.current !== null && data.length > prevCountRef.current) {
@@ -95,11 +101,15 @@ export function useRequests(extraQuery?: string, opts: { actionsOnly?: boolean; 
     } finally {
       setLoading(false);
     }
-  }, [extraQuery]);
+  }, [extraQuery, fetchLimit]);
 
   useEffect(() => {
     if (actionsOnly) return;
-    fetchRequests();
+    // Сменился запрос (например, месяц календаря): это другой набор заявок, а не «новые заявки».
+    // Старые данные остаются на экране, пока не придут новые — без мигания скелетона.
+    prevCountRef.current = null;
+    fetchRequests(loadedOnceRef.current);
+    loadedOnceRef.current = true;
     // Не опрашиваем сервер, пока вкладка скрыта; при возврате — сразу обновляем
     pollRef.current = setInterval(() => { if (!document.hidden) fetchRequests(true); }, pollMs);
     const onVisible = () => { if (!document.hidden) fetchRequests(true); };
