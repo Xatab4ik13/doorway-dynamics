@@ -3,9 +3,8 @@
 Move to Yandex (primary) with Timeweb as standby — switched 04.12.2026.
 
 - [ ] User checks CRM after the switch: login, save a request, upload a file, send to Doorium.
-- [ ] After DNS settles: enable http->https redirect on Yandex nginx; remove the temporary api proxy on Timeweb.
 - [ ] Decide Telegram notifications on Yandex (NOTIFY_DRIVER is "both"; user earlier wanted Telegram off).
-- [ ] Turn Timeweb VPS into a standby: drop old slot "yandex", re-seed its DB as a replica of Yandex, put a copy of the site build there.
+- [ ] Standby: DB replica on Timeweb is live (04.12.2026); still to do — copy of the site build + nginx site config on Timeweb.
 - [ ] Daily DB dump + Yandex disk snapshots; short failover runbook.
 - [ ] Point the backend deploy workflow (GitHub secrets) at the Yandex VM.
 - [ ] User rotates the secrets that were pasted in chat.
