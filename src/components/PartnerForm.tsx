@@ -1,3 +1,4 @@
+import HoneypotField, { readHoneypot } from "@/components/HoneypotField";
 import { useState } from "react";
 import { motion } from "framer-motion";
 import { toast } from "sonner";
@@ -25,6 +26,7 @@ const PartnerForm = () => {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    const honeypot = readHoneypot(e.currentTarget as HTMLFormElement);
     if (form.phone.replace(/\D/g, "").length < 11) {
       toast.error("Введите корректный номер телефона");
       return;
@@ -46,6 +48,7 @@ const PartnerForm = () => {
           store_address: form.storeAddress,
           phone: form.phone,
           email: form.email,
+          fax: honeypot,
         },
       });
       toast.success("Заявка отправлена! Мы свяжемся с вами в ближайшее время.");
@@ -79,7 +82,8 @@ const PartnerForm = () => {
             Оставить заявку на сотрудничество
           </h2>
 
-          <form onSubmit={handleSubmit} className="space-y-0">
+          <form onSubmit={handleSubmit} className="space-y-0 relative">
+            <HoneypotField />
             <input
               type="text"
               placeholder="ФИО"

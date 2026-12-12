@@ -5,6 +5,7 @@ import { Loader2, ShieldCheck } from "lucide-react";
 import api from "@/lib/api";
 import AddressInput from "@/components/AddressInput";
 import { formatPhone } from "@/lib/formatPhone";
+import HoneypotField, { readHoneypot } from "@/components/HoneypotField";
 
 function generateCaptcha() {
   const a = Math.floor(Math.random() * 10) + 1;
@@ -56,6 +57,7 @@ const ContactForm = forwardRef<ContactFormRef>((_, ref) => {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    const honeypot = readHoneypot(e.currentTarget as HTMLFormElement);
     if (!filtersSelected) {
       toast.error("Пожалуйста, выберите город и тип заявки");
       return;
@@ -85,6 +87,7 @@ const ContactForm = forwardRef<ContactFormRef>((_, ref) => {
           extra_name: form.extraName || undefined,
           extra_phone: form.extraPhone || undefined,
           source: "site",
+          fax: honeypot,
         },
       });
       toast.success("Заявка отправлена! Мы свяжемся с вами в ближайшее время.");
@@ -165,6 +168,7 @@ const ContactForm = forwardRef<ContactFormRef>((_, ref) => {
 
           {/* Form */}
           <form onSubmit={handleSubmit} className="space-y-0 relative">
+            <HoneypotField />
             {!filtersSelected && (
               <div className="absolute inset-0 z-10 cursor-not-allowed" onClick={() => toast.info("Сначала выберите город и тип заявки")} />
             )}

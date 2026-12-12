@@ -1,3 +1,4 @@
+import HoneypotField, { readHoneypot } from "@/components/HoneypotField";
 import { useEffect, useState, useRef } from "react";
 import { motion } from "framer-motion";
 import { toast } from "sonner";
@@ -37,6 +38,7 @@ const ReclamationPage = () => {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    const honeypot = readHoneypot(e.currentTarget as HTMLFormElement);
     if (!selectedCity) {
       toast.error("Пожалуйста, выберите город");
       return;
@@ -76,6 +78,7 @@ const ReclamationPage = () => {
           type: "reclamation",
           work_description: form.description,
           source: "site",
+          fax: honeypot,
           ...(photos ? { photos } : {}),
         }),
       });
@@ -261,6 +264,7 @@ const ReclamationPage = () => {
             </div>
 
             <form onSubmit={handleSubmit} className="space-y-0 relative">
+            <HoneypotField />
               {!selectedCity && (
                 <div
                   className="absolute inset-0 z-10 cursor-not-allowed"

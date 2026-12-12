@@ -1,3 +1,4 @@
+import HoneypotField, { readHoneypot } from "@/components/HoneypotField";
 import { useState, useMemo } from "react";
 import { motion } from "framer-motion";
 import { Link } from "react-router-dom";
@@ -37,6 +38,7 @@ const RegisterPage = () => {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    const honeypot = readHoneypot(e.currentTarget as HTMLFormElement);
     if (pin.length !== 4) {
       toast.error("ПИН-код должен содержать ровно 4 цифры");
       return;
@@ -55,7 +57,7 @@ const RegisterPage = () => {
     try {
       await api("/api/auth/register", {
         method: "POST",
-        body: { name, phone, pin, role, telegram_id: telegramId.trim() },
+        body: { name, phone, pin, role, telegram_id: telegramId.trim(), fax: honeypot },
       });
       setSuccess(true);
       toast.success("Заявка на регистрацию отправлена!");
@@ -112,7 +114,8 @@ const RegisterPage = () => {
           </p>
         </div>
 
-        <form onSubmit={handleSubmit} className="space-y-0">
+        <form onSubmit={handleSubmit} className="space-y-0 relative">
+          <HoneypotField />
           <div className="relative">
             <User size={16} className="absolute left-0 top-1/2 -translate-y-1/2 text-muted-foreground" />
             <input

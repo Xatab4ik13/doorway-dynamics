@@ -10,6 +10,7 @@ const multer = require('multer');
 const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcrypt');
+const { rejectSpam } = require('./spamGuard');
 
 // === Нормализация телефона ===
 function normalizePhone(phone) {
@@ -304,6 +305,7 @@ setInterval(() => registerAttempts.clear(), 15 * 60 * 1000);
 
 // Registration (public) — phone + PIN + name + role
 app.post('/api/auth/register', async (req, res) => {
+  if (rejectSpam(req, res, { success: true, message: 'Регистрация отправлена на одобрение администратору' })) return;
   const ip = req.ip || req.connection.remoteAddress;
   const attempts = registerAttempts.get(ip) || 0;
   if (attempts >= 5) {
@@ -692,6 +694,7 @@ app.get('/api/requests', auth, async (req, res) => {
 });
 // Публичная заявка с сайта
 app.post('/api/requests/public', async (req, res) => {
+  if (rejectSpam(req, res, { success: true })) return;
   try {
     const { client_name, client_phone: rawPhone, client_address, city, type, work_description, extra_name, extra_phone: rawExtraPhone, source, photos } = req.body;
     const client_phone = normalizePhone(rawPhone) || rawPhone;
@@ -1525,6 +1528,7 @@ const partnerFormAttempts = new Map();
 setInterval(() => partnerFormAttempts.clear(), 15 * 60 * 1000);
 
 app.post('/api/partner-form', async (req, res) => {
+  if (rejectSpam(req, res, { success: true })) return;
   const ip = req.ip || req.connection.remoteAddress;
   const attempts = partnerFormAttempts.get(ip) || 0;
   if (attempts >= 5) {
