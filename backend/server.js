@@ -13,6 +13,9 @@ const bcrypt = require('bcrypt');
 const { rejectSpam } = require('./spamGuard');
 const { createPinGuard, isInternalCall } = require('./loginGuard');
 const pinGuard = createPinGuard();
+// Журнал входов: кто, под кем и с какого адреса (без ПИН-кодов)
+const clientIp = (req) => String(req.headers['x-real-ip'] || req.headers['x-forwarded-for'] || req.socket?.remoteAddress || '').split(',')[0].trim();
+const logLogin = (req, how, user) => console.log(`LOGIN ${how} ${new Date().toISOString()} ip=${clientIp(req)} role=${user.role} phone=${user.phone || '-'} name=${user.name}`);
 
 // === Нормализация телефона ===
 function normalizePhone(phone) {
@@ -289,6 +292,7 @@ app.post('/api/auth/admin', async (req, res) => {
     const user = rows[0];
     const match = await bcrypt.compare(password, user.password_hash);
     if (!match) return res.status(403).json({ error: 'Неверный пароль' });
+    logLogin(req, 'admin', user);
     const token = jwt.sign(
       { id: user.id, role: user.role, name: user.name },
       process.env.JWT_SECRET,
@@ -375,6 +379,7 @@ app.post('/api/auth/pin', async (req, res) => {
             process.env.JWT_SECRET,
             { expiresIn: '365d' }
           );
+          logLogin(req, 'device', user);
           return res.json({ token, user: { id: user.id, name: user.name, role: user.role }, device_token: newDeviceToken });
         }
       } catch {
@@ -386,10 +391,11 @@ app.post('/api/auth/pin', async (req, res) => {
     if (pinGuard.isLocked(phone)) return res.status(429).json({ error: 'Слишком много неверных попыток. Попробуйте через 15 минут.' });
     if (user.pin !== pin) {
       pinGuard.fail(phone);
-      console.warn(`Wrong PIN for ${phone}`);
+      console.warn(`LOGIN wrong-pin ${new Date().toISOString()} ip=${clientIp(req)} phone=${phone}`);
       return res.status(403).json({ error: 'Неверный ПИН-код' });
     }
     pinGuard.success(phone);
+    logLogin(req, 'pin', user);
 
     const token = jwt.sign(
       { id: user.id, role: user.role, name: user.name },
