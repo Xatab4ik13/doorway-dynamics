@@ -7,12 +7,13 @@ const source = fs.readFileSync(`${__dirname}/server.js`, 'utf8');
 const start = source.indexOf('const activeCache = new Map()');
 const code = source.slice(start, source.indexOf('\n};\n', source.indexOf('const auth = async', start)) + 4) + '\nresult.auth = auth;';
 
-async function call(rows) {
+async function call(rows, tokenPv = 'pv:1111') {
   const result = {};
   const context = vm.createContext({
     result, Map, Date, console: { error() {} },
     process: { env: { JWT_SECRET: 's' } },
-    jwt: { verify: (t) => { if (t !== 'good') throw new Error('bad'); return { id: 'u1', role: 'partner' }; } },
+    passwordStamp: (pin) => 'pv:' + (pin || ''), String,
+    jwt: { verify: (t) => { if (t !== 'good') throw new Error('bad'); return { id: 'u1', role: 'partner', pv: tokenPv }; } },
     pool: { query: async () => ({ rows }) },
   });
   vm.runInContext(code, context);
@@ -23,11 +24,17 @@ async function call(rows) {
 }
 
 test('активный сотрудник проходит', async () => {
-  assert.deepEqual(await call([{ active: true }]), { status: 200, passed: true });
+  assert.deepEqual(await call([{ active: true, pin: '1111' }]), { status: 200, passed: true });
 });
 test('отключённый аккаунт теряет доступ с действующим входом', async () => {
-  assert.deepEqual(await call([{ active: false }]), { status: 401, passed: false });
+  assert.deepEqual(await call([{ active: false, pin: '1111' }]), { status: 401, passed: false });
 });
 test('удалённый аккаунт теряет доступ', async () => {
   assert.deepEqual(await call([]), { status: 401, passed: false });
+});
+test('после смены пароля старый вход перестаёт работать', async () => {
+  assert.deepEqual(await call([{ active: true, pin: '48205917' }]), { status: 401, passed: false });
+});
+test('вход, выданный до привязки к паролю, не принимается', async () => {
+  assert.deepEqual(await call([{ active: true, pin: '1111' }], null), { status: 401, passed: false });
 });

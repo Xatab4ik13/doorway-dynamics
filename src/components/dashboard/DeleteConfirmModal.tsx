@@ -5,9 +5,10 @@ interface DeleteConfirmModalProps {
   description: string;
   onClose: () => void;
   onConfirm: () => void;
+  confirmLabel?: string;
 }
 
-const DeleteConfirmModal = ({ title, description, onClose, onConfirm }: DeleteConfirmModalProps) => {
+const DeleteConfirmModal = ({ title, description, onClose, onConfirm, confirmLabel = "Удалить" }: DeleteConfirmModalProps) => {
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
       <div className="absolute inset-0 bg-black/40" onClick={onClose} />
@@ -24,7 +25,7 @@ const DeleteConfirmModal = ({ title, description, onClose, onConfirm }: DeleteCo
             Отмена
           </button>
           <button onClick={onConfirm} className="flex-1 px-4 py-2 rounded-lg text-sm font-medium bg-destructive text-destructive-foreground hover:bg-destructive/90 transition-colors">
-            Удалить
+            {confirmLabel}
           </button>
         </div>
       </div>

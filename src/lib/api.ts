@@ -36,6 +36,12 @@ export async function api<T = any>(endpoint: string, options: ApiOptions = {}): 
     }
   })() : null;
 
+  // Вход перестал действовать (сменили пароль, отключили аккаунт) — отправляем на страницу входа
+  if (res.status === 401 && auth && localStorage.getItem("token")) {
+    ["token", "user", "device_token", "device_phone"].forEach((k) => localStorage.removeItem(k));
+    window.location.assign("/login");
+  }
+
   if (!res.ok) {
     throw new Error(typeof data === "object" && data && "error" in data ? String(data.error) : typeof data === "string" && data ? data : "Ошибка сервера");
   }

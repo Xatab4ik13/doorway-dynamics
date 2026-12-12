@@ -3,7 +3,8 @@ import DashboardLayout from "@/components/dashboard/DashboardLayout";
 import { Card, CardContent } from "@/components/ui/card";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { roleLabels, type UserRole } from "@/data/mockDashboard";
-import { UserPlus, Trash2, Search, Loader2, CheckCircle } from "lucide-react";
+import { UserPlus, Trash2, Search, Loader2, CheckCircle, KeyRound } from "lucide-react";
+import { exportPasswords, type IssuedPassword } from "@/lib/exportPasswords";
 import CreateAccountModal from "@/components/dashboard/CreateAccountModal";
 import AccountDetailModal from "@/components/dashboard/AccountDetailModal";
 import DeleteConfirmModal from "@/components/dashboard/DeleteConfirmModal";
@@ -34,7 +35,9 @@ const roleColorMap: Record<UserRole, string> = {
 
 const AdminAccounts = () => {
   const isMobile = useIsMobile();
-  const { user: authUser } = useAuth();
+  const { user: authUser, login } = useAuth();
+  const [confirmReset, setConfirmReset] = useState(false);
+  const [resetting, setResetting] = useState(false);
   const [users, setUsers] = useState<UserAccount[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
@@ -109,6 +112,22 @@ const AdminAccounts = () => {
     }
   };
 
+  const handleResetAll = async () => {
+    setConfirmReset(false);
+    setResetting(true);
+    try {
+      const data = await api<{ users: IssuedPassword[]; token?: string }>("/api/users/reset-passwords", { method: "POST", auth: true });
+      if (data.token && authUser) login(data.token, authUser);
+      await exportPasswords(data.users);
+      toast.success(`Новые пароли выданы: ${data.users.length}. Файл скачан.`);
+      fetchUsers();
+    } catch (err: any) {
+      toast.error(err.message || "Не удалось выдать пароли");
+    } finally {
+      setResetting(false);
+    }
+  };
+
   const handleActivate = async (u: UserAccount) => {
     try {
       await handleUpdate(u.id, { active: true });
@@ -121,12 +140,21 @@ const AdminAccounts = () => {
       <div className="space-y-6">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <h1 className="text-2xl font-heading font-bold animate-fade-up">Аккаунты</h1>
-          <button
-            onClick={() => setShowCreate(true)}
-            className="flex items-center gap-2 px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 transition-colors"
-          >
-            <UserPlus size={16} /> Создать
-          </button>
+          <div className="flex flex-wrap gap-2">
+            <button
+              onClick={() => setConfirmReset(true)}
+              disabled={resetting}
+              className="flex items-center gap-2 px-4 py-2 border border-border bg-background rounded-lg text-sm font-medium hover:bg-accent transition-colors disabled:opacity-50"
+            >
+              {resetting ? <Loader2 size={16} className="animate-spin" /> : <KeyRound size={16} />} Выдать новые пароли всем
+            </button>
+            <button
+              onClick={() => setShowCreate(true)}
+              className="flex items-center gap-2 px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 transition-colors"
+            >
+              <UserPlus size={16} /> Создать
+            </button>
+          </div>
         </div>
 
         <Card>
@@ -264,6 +292,15 @@ const AdminAccounts = () => {
           description={`Аккаунт "${deleteTarget.name}" будет удалён без возможности восстановления.`}
           onClose={() => setDeleteTarget(null)}
           onConfirm={handleDelete}
+        />
+      )}
+      {confirmReset && (
+        <DeleteConfirmModal
+          title="Выдать новые пароли всем?"
+          description="Старые ПИН-коды и пароли перестанут работать сразу, все сотрудники выйдут из CRM. Скачается Excel-файл с новыми паролями — разошлите их лично."
+          confirmLabel="Выдать пароли"
+          onClose={() => setConfirmReset(false)}
+          onConfirm={handleResetAll}
         />
       )}
       {detailTarget && (

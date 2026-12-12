@@ -7,6 +7,7 @@ import logo from "@/assets/logo.png";
 import { UserPlus, Loader2, Phone, Lock, User, ShieldCheck, Send, ExternalLink } from "lucide-react";
 import { roleLabels } from "@/data/mockDashboard";
 import api from "@/lib/api";
+import { PASSWORD_LENGTH, PASSWORD_RULE, isValidPassword } from "@/lib/password";
 import { InputOTP, InputOTPGroup, InputOTPSlot } from "@/components/ui/input-otp";
 import { formatPhone } from "@/lib/formatPhone";
 
@@ -39,8 +40,8 @@ const RegisterPage = () => {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const honeypot = readHoneypot(e.currentTarget as HTMLFormElement);
-    if (pin.length !== 4) {
-      toast.error("ПИН-код должен содержать ровно 4 цифры");
+    if (!isValidPassword(pin)) {
+      toast.error(PASSWORD_RULE);
       return;
     }
     if (!telegramId.trim() || !/^\d+$/.test(telegramId.trim())) {
@@ -83,7 +84,7 @@ const RegisterPage = () => {
           </div>
           <h1 className="heading-md">Заявка отправлена!</h1>
           <p className="text-sm text-muted-foreground leading-relaxed">
-            Ваш аккаунт ожидает активации администратором. После активации вы сможете войти по номеру телефона и ПИН-коду.
+            Ваш аккаунт ожидает активации администратором. После активации вы сможете войти по номеру телефона и паролю.
           </p>
           <Link
             to="/login"
@@ -141,19 +142,23 @@ const RegisterPage = () => {
 
           <div className="pt-6 pb-2">
             <label className="text-xs font-medium text-muted-foreground mb-3 block flex items-center gap-1.5">
-              <Lock size={12} /> Придумайте 4-значный ПИН-код
+              <Lock size={12} /> Придумайте пароль из 8 цифр
             </label>
             <div className="flex justify-center">
               <InputOTP
-                maxLength={4}
+                maxLength={PASSWORD_LENGTH}
                 value={pin}
                 onChange={setPin}
               >
                 <InputOTPGroup>
-                  <InputOTPSlot index={0} className="w-14 h-14 text-xl font-bold rounded-xl border" />
-                  <InputOTPSlot index={1} className="w-14 h-14 text-xl font-bold rounded-xl border" />
-                  <InputOTPSlot index={2} className="w-14 h-14 text-xl font-bold rounded-xl border" />
-                  <InputOTPSlot index={3} className="w-14 h-14 text-xl font-bold rounded-xl border" />
+                  <InputOTPSlot index={0} className="w-9 h-12 sm:w-11 sm:h-14 text-lg font-bold border" />
+                  <InputOTPSlot index={1} className="w-9 h-12 sm:w-11 sm:h-14 text-lg font-bold border" />
+                  <InputOTPSlot index={2} className="w-9 h-12 sm:w-11 sm:h-14 text-lg font-bold border" />
+                  <InputOTPSlot index={3} className="w-9 h-12 sm:w-11 sm:h-14 text-lg font-bold border" />
+                  <InputOTPSlot index={4} className="w-9 h-12 sm:w-11 sm:h-14 text-lg font-bold border" />
+                  <InputOTPSlot index={5} className="w-9 h-12 sm:w-11 sm:h-14 text-lg font-bold border" />
+                  <InputOTPSlot index={6} className="w-9 h-12 sm:w-11 sm:h-14 text-lg font-bold border" />
+                  <InputOTPSlot index={7} className="w-9 h-12 sm:w-11 sm:h-14 text-lg font-bold border" />
                 </InputOTPGroup>
               </InputOTP>
             </div>

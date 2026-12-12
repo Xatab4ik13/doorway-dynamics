@@ -3,6 +3,7 @@ import { X, Save, Loader2, Phone, Mail, StickyNote, Send, Lock, Eye, EyeOff, Pow
 import EmployeeProfileModal from "./EmployeeProfileModal";
 import { roleLabels, type UserRole } from "@/data/mockDashboard";
 import { motion, AnimatePresence } from "framer-motion";
+import { PASSWORD_LENGTH, generatePassword } from "@/lib/password";
 
 interface UserAccount {
   id: string;
@@ -130,18 +131,27 @@ const AccountDetailModal = ({ user, onClose, onSave }: AccountDetailModalProps) 
             </div>
 
             <div>
-              <label className="text-xs font-medium text-muted-foreground mb-1.5 flex items-center gap-1.5">
-                <Lock size={12} /> ПИН-код
-              </label>
+              <div className="flex items-center justify-between mb-1.5">
+                <label className="text-xs font-medium text-muted-foreground flex items-center gap-1.5">
+                  <Lock size={12} /> Пароль (8 цифр)
+                </label>
+                <button
+                  type="button"
+                  onClick={() => { setPin(generatePassword()); setShowPin(true); }}
+                  className="text-[11px] font-medium text-primary hover:underline"
+                >
+                  Выдать новый
+                </button>
+              </div>
               <div className="relative">
                 <input
                   type={showPin ? "text" : "password"}
                   inputMode="numeric"
-                  maxLength={4}
+                  maxLength={PASSWORD_LENGTH}
                   value={pin}
-                  onChange={(e) => setPin(e.target.value.replace(/\D/g, "").slice(0, 4))}
-                  className={inputClass + " pr-10 tracking-[0.5em]"}
-                  placeholder="••••"
+                  onChange={(e) => setPin(e.target.value.replace(/\D/g, "").slice(0, PASSWORD_LENGTH))}
+                  className={inputClass + " pr-10 tracking-[0.3em]"}
+                  placeholder="••••••••"
                 />
                 <button
                   type="button"

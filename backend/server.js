@@ -12,7 +12,11 @@ const jwt = require('jsonwebtoken');
 const bcrypt = require('bcrypt');
 const { rejectSpam } = require('./spamGuard');
 const { createPinGuard, isInternalCall } = require('./loginGuard');
+const { PASSWORD_RULE, isValidPassword, generatePassword, samePassword, passwordStamp } = require('./passwords');
 const pinGuard = createPinGuard();
+// Вход привязан к текущему паролю: после смены пароля старые входы и «запомненные устройства» перестают работать
+const signSession = (user) => jwt.sign({ id: user.id, role: user.role, name: user.name, pv: passwordStamp(user.pin) }, process.env.JWT_SECRET, { expiresIn: '30d' });
+const signDevice = (user) => jwt.sign({ phone: user.phone, type: 'device', pv: passwordStamp(user.pin) }, process.env.JWT_SECRET, { expiresIn: '365d' });
 // Журнал входов: кто, под кем и с какого адреса (без ПИН-кодов)
 const clientIp = (req) => String(req.headers['x-real-ip'] || req.headers['x-forwarded-for'] || req.socket?.remoteAddress || '').split(',')[0].trim();
 const logLogin = (req, how, user) => console.log(`LOGIN ${how} ${new Date().toISOString()} ip=${clientIp(req)} role=${user.role} phone=${user.phone || '-'} name=${user.name}`);
@@ -97,10 +101,6 @@ function isValidTransition(type, fromStatus, toStatus, role) {
   return toIdx >= fromIdx;
 }
 
-// Generate random 4-digit PIN
-function generatePin() {
-  return String(Math.floor(1000 + Math.random() * 9000));
-}
 
 const app = express();
 const PORT = process.env.PORT || 3001;
@@ -145,15 +145,16 @@ const upload = multer({
 });
 
 // Отключённый или удалённый аккаунт теряет доступ сразу, а не через 30 дней действия входа
-const activeCache = new Map(); // id -> { active, at }
+const activeCache = new Map(); // id -> { active, pv, at }
 const ACTIVE_CACHE_MS = 30 * 1000;
 async function isUserActive(id) {
+  id = String(id);
   const hit = activeCache.get(id);
-  if (hit && Date.now() - hit.at < ACTIVE_CACHE_MS) return hit.active;
-  const { rows } = await pool.query('SELECT active FROM users WHERE id = $1', [id]);
-  const active = rows.length > 0 && rows[0].active === true;
-  activeCache.set(id, { active, at: Date.now() });
-  return active;
+  if (hit && Date.now() - hit.at < ACTIVE_CACHE_MS) return hit;
+  const { rows } = await pool.query('SELECT active, pin FROM users WHERE id = $1', [id]);
+  const entry = { active: rows.length > 0 && rows[0].active === true, pv: passwordStamp(rows[0] && rows[0].pin), at: Date.now() };
+  activeCache.set(id, entry);
+  return entry;
 }
 
 const auth = async (req, res, next) => {
@@ -166,7 +167,9 @@ const auth = async (req, res, next) => {
     return res.status(401).json({ error: 'Невалидный токен' });
   }
   try {
-    if (!user.id || !(await isUserActive(user.id))) return res.status(401).json({ error: 'Аккаунт отключён' });
+    const state = user.id ? await isUserActive(user.id) : null;
+    if (!state || !state.active) return res.status(401).json({ error: 'Аккаунт отключён' });
+    if (user.pv !== state.pv) return res.status(401).json({ error: 'Пароль изменён, войдите заново' });
   } catch (err) {
     console.error('Auth active check error:', err.message);
     return res.status(500).json({ error: 'Ошибка проверки доступа' });
@@ -323,11 +326,7 @@ app.post('/api/auth/admin', async (req, res) => {
     }
     pinGuard.success(adminKey);
     logLogin(req, 'admin', user);
-    const token = jwt.sign(
-      { id: user.id, role: user.role, name: user.name },
-      process.env.JWT_SECRET,
-      { expiresIn: '30d' }
-    );
+    const token = signSession(user);
     res.json({ token, user: { id: user.id, name: user.name, role: user.role } });
   } catch (err) {
     console.error('Admin auth error:', err);
@@ -354,8 +353,8 @@ app.post('/api/auth/register', async (req, res) => {
   if (!name || !phone || !pin || !role || !telegram_id) {
     return res.status(400).json({ error: 'Заполните все обязательные поля' });
   }
-  if (!/^\d{4}$/.test(pin)) {
-    return res.status(400).json({ error: 'ПИН-код должен быть 4 цифры' });
+  if (!isValidPassword(pin)) {
+    return res.status(400).json({ error: PASSWORD_RULE });
   }
   if (!/^\d+$/.test(telegram_id)) {
     return res.status(400).json({ error: 'Telegram ID должен содержать только цифры' });
@@ -398,17 +397,9 @@ app.post('/api/auth/pin', async (req, res) => {
     if (device_token) {
       try {
         const decoded = jwt.verify(device_token, process.env.JWT_SECRET);
-        if (decoded.phone === phone && decoded.type === 'device') {
-          const token = jwt.sign(
-            { id: user.id, role: user.role, name: user.name },
-            process.env.JWT_SECRET,
-            { expiresIn: '30d' }
-          );
-          const newDeviceToken = jwt.sign(
-            { phone, type: 'device' },
-            process.env.JWT_SECRET,
-            { expiresIn: '365d' }
-          );
+        if (decoded.phone === phone && decoded.type === 'device' && decoded.pv === passwordStamp(user.pin)) {
+          const token = signSession(user);
+          const newDeviceToken = signDevice(user);
           logLogin(req, 'device', user);
           return res.json({ token, user: { id: user.id, name: user.name, role: user.role }, device_token: newDeviceToken });
         }
@@ -417,26 +408,18 @@ app.post('/api/auth/pin', async (req, res) => {
       }
     }
 
-    if (!pin) return res.status(400).json({ error: 'Введите ПИН-код' });
+    if (typeof pin !== 'string' || !pin) return res.status(400).json({ error: 'Введите пароль' });
     if (pinGuard.isLocked(phone)) return res.status(429).json({ error: 'Слишком много неверных попыток. Попробуйте через 15 минут.' });
-    if (user.pin !== pin) {
+    if (!samePassword(user.pin, pin)) {
       pinGuard.fail(phone);
       console.warn(`LOGIN wrong-pin ${new Date().toISOString()} ip=${clientIp(req)} phone=${phone}`);
-      return res.status(403).json({ error: 'Неверный ПИН-код' });
+      return res.status(403).json({ error: 'Неверный пароль' });
     }
     pinGuard.success(phone);
     logLogin(req, 'pin', user);
 
-    const token = jwt.sign(
-      { id: user.id, role: user.role, name: user.name },
-      process.env.JWT_SECRET,
-      { expiresIn: '30d' }
-    );
-    const newDeviceToken = jwt.sign(
-      { phone, type: 'device' },
-      process.env.JWT_SECRET,
-      { expiresIn: '365d' }
-    );
+    const token = signSession(user);
+    const newDeviceToken = signDevice(user);
     res.json({ token, user: { id: user.id, name: user.name, role: user.role }, device_token: newDeviceToken });
   } catch (err) {
     console.error('PIN auth error:', err);
@@ -467,11 +450,7 @@ app.post('/api/auth/telegram/confirm', async (req, res) => {
     );
     if (rows.length === 0) return res.status(403).json({ error: 'Пользователь не найден' });
     const user = rows[0];
-    const token = jwt.sign(
-      { id: user.id, role: user.role, name: user.name },
-      process.env.JWT_SECRET,
-      { expiresIn: '30d' }
-    );
+    const token = signSession(user);
     telegramSessions.set(code, {
       status: 'confirmed',
       token,
@@ -502,7 +481,8 @@ app.get('/api/users', auth, async (req, res) => {
     const { rows } = await pool.query(
       'SELECT id, name, role, telegram_id, phone, email, notes, pin, active, created_at FROM users ORDER BY created_at DESC'
     );
-    res.json(rows);
+    // Пароли сотрудников видит только администратор
+    res.json(req.user.role === 'admin' ? rows : rows.map(({ pin, ...u }) => u));
   } catch (err) {
     console.error('Get users error:', err);
     res.status(500).json({ error: 'Ошибка загрузки' });
@@ -512,6 +492,7 @@ app.get('/api/users', auth, async (req, res) => {
 app.post('/api/users', auth, async (req, res) => {
   if (req.user.role !== 'admin') return res.status(403).json({ error: 'Доступ запрещён' });
   const { name, role, telegramId, phone, email, notes, pin } = req.body;
+  if (pin && !isValidPassword(pin)) return res.status(400).json({ error: PASSWORD_RULE });
   try {
     const { rows } = await pool.query(
       'INSERT INTO users (name, role, telegram_id, phone, email, notes, pin, active) VALUES ($1, $2, $3, $4, $5, $6, $7, true) RETURNING *',
@@ -521,6 +502,37 @@ app.post('/api/users', auth, async (req, res) => {
   } catch (err) {
     console.error('Create user error:', err);
     res.status(500).json({ error: 'Ошибка создания' });
+  }
+});
+
+// Выдать новые пароли всем, кто входит по телефону. Старые ПИН-коды и входы перестают работать сразу.
+app.post('/api/users/reset-passwords', auth, async (req, res) => {
+  if (req.user.role !== 'admin') return res.status(403).json({ error: 'Доступ запрещён' });
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const { rows } = await client.query(
+      "SELECT id, name, role, phone, active FROM users WHERE phone IS NOT NULL AND phone <> '' AND (role <> 'admin' OR pin IS NOT NULL) ORDER BY role, name FOR UPDATE"
+    );
+    const issued = [];
+    for (const u of rows) {
+      const password = generatePassword();
+      await client.query('UPDATE users SET pin = $1 WHERE id = $2', [password, u.id]);
+      issued.push({ id: u.id, name: u.name, role: u.role, phone: u.phone, active: u.active, password });
+    }
+    await client.query('COMMIT');
+    activeCache.clear();
+    console.log(`PASSWORDS reset-all ${new Date().toISOString()} by=${req.user.name} count=${issued.length}`);
+    // Тому, кто нажал кнопку, выдаём новый вход, чтобы его не выкинуло из CRM
+    const me = issued.find((u) => String(u.id) === String(req.user.id));
+    const token = me ? signSession({ id: req.user.id, role: req.user.role, name: req.user.name, pin: me.password }) : undefined;
+    res.json({ users: issued.map(({ id, ...u }) => u), token });
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    console.error('Reset passwords error:', err.message);
+    res.status(500).json({ error: 'Не удалось выдать пароли, старые остались без изменений' });
+  } finally {
+    client.release();
   }
 });
 
@@ -537,7 +549,13 @@ app.put('/api/users/:id', auth, async (req, res) => {
     if (email !== undefined) { fields.push(`email = $${idx++}`); values.push(email || null); }
     if (notes !== undefined) { fields.push(`notes = $${idx++}`); values.push(notes || null); }
     if (telegram_id !== undefined) { fields.push(`telegram_id = $${idx++}`); values.push(telegram_id || null); }
-    if (pin !== undefined) { fields.push(`pin = $${idx++}`); values.push(pin || null); }
+    if (pin !== undefined) {
+      // Старый ПИН-код можно оставить как есть, новый пароль обязан быть из 8 цифр
+      const current = await pool.query('SELECT pin FROM users WHERE id = $1', [id]);
+      const unchanged = current.rows.length > 0 && (current.rows[0].pin || null) === (pin || null);
+      if (!unchanged && pin && !isValidPassword(pin)) return res.status(400).json({ error: PASSWORD_RULE });
+      fields.push(`pin = $${idx++}`); values.push(pin || null);
+    }
     if (active !== undefined) { fields.push(`active = $${idx++}`); values.push(active); }
     if (role !== undefined) { fields.push(`role = $${idx++}`); values.push(role); }
     if (fields.length === 0) return res.status(400).json({ error: 'Нет данных' });
@@ -1652,7 +1670,7 @@ app.post('/api/partner-forms/:id/approve', auth, async (req, res) => {
     }
 
     // Generate PIN
-    const pin = generatePin();
+    const pin = generatePassword();
 
     // Create user account
     const { rows } = await pool.query(
@@ -1663,7 +1681,7 @@ app.post('/api/partner-forms/:id/approve', auth, async (req, res) => {
     // Update partner form status
     await pool.query(
       'UPDATE partner_forms SET status = $1, notes = COALESCE(notes, \'\') || $2 WHERE id = $3',
-      ['done', `\nАккаунт создан. ПИН: ${pin}`, req.params.id]
+      ['done', `\nАккаунт создан.`, req.params.id]
     );
 
     // Notify partner via Telegram if they have telegram_id (they won't at this point, but send SMS/manual notification)
@@ -1672,7 +1690,7 @@ app.post('/api/partner-forms/:id/approve', auth, async (req, res) => {
       success: true, 
       user: rows[0], 
       pin,
-      message: `Аккаунт партнёра создан. ПИН-код: ${pin}` 
+      message: `Аккаунт партнёра создан. Пароль: ${pin}` 
     });
   } catch (err) {
     console.error('Approve partner error:', err);

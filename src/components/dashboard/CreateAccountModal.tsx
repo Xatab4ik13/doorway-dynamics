@@ -1,3 +1,5 @@
+import { toast } from "sonner";
+import { PASSWORD_LENGTH, PASSWORD_RULE, isValidPassword } from "@/lib/password";
 import { useState } from "react";
 import { X, Phone, Lock, StickyNote, Mail } from "lucide-react";
 import { formatPhone } from "@/lib/formatPhone";
@@ -21,7 +23,10 @@ const CreateAccountModal = ({ onClose, onSave }: CreateAccountModalProps) => {
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (pin.length !== 4) return;
+    if (!isValidPassword(pin)) {
+      toast.error(PASSWORD_RULE);
+      return;
+    }
     onSave({ name, role, phone, pin, email: email || undefined, notes: notes || undefined });
   };
 
@@ -53,15 +58,19 @@ const CreateAccountModal = ({ onClose, onSave }: CreateAccountModalProps) => {
 
           <div>
             <label className="text-xs font-medium text-muted-foreground mb-1.5 flex items-center gap-1">
-              <Lock size={14} /> ПИН-код (4 цифры) <span className="text-destructive">*</span>
+              <Lock size={14} /> Пароль (8 цифр) <span className="text-destructive">*</span>
             </label>
             <div className="flex justify-center pt-1">
-              <InputOTP maxLength={4} value={pin} onChange={setPin}>
+              <InputOTP maxLength={PASSWORD_LENGTH} value={pin} onChange={setPin}>
                 <InputOTPGroup>
-                  <InputOTPSlot index={0} className="w-12 h-12 text-lg font-bold rounded-xl border" />
-                  <InputOTPSlot index={1} className="w-12 h-12 text-lg font-bold rounded-xl border" />
-                  <InputOTPSlot index={2} className="w-12 h-12 text-lg font-bold rounded-xl border" />
-                  <InputOTPSlot index={3} className="w-12 h-12 text-lg font-bold rounded-xl border" />
+                  <InputOTPSlot index={0} className="w-9 h-11 text-base font-bold border" />
+                  <InputOTPSlot index={1} className="w-9 h-11 text-base font-bold border" />
+                  <InputOTPSlot index={2} className="w-9 h-11 text-base font-bold border" />
+                  <InputOTPSlot index={3} className="w-9 h-11 text-base font-bold border" />
+                  <InputOTPSlot index={4} className="w-9 h-11 text-base font-bold border" />
+                  <InputOTPSlot index={5} className="w-9 h-11 text-base font-bold border" />
+                  <InputOTPSlot index={6} className="w-9 h-11 text-base font-bold border" />
+                  <InputOTPSlot index={7} className="w-9 h-11 text-base font-bold border" />
                 </InputOTPGroup>
               </InputOTP>
             </div>
@@ -103,7 +112,7 @@ const CreateAccountModal = ({ onClose, onSave }: CreateAccountModalProps) => {
             <button type="button" onClick={onClose} className="px-4 py-2 rounded-lg text-sm font-medium bg-accent text-foreground hover:bg-accent/80 transition-colors">
               Отмена
             </button>
-            <button type="submit" disabled={pin.length !== 4} className="px-4 py-2 rounded-lg text-sm font-medium bg-primary text-primary-foreground hover:bg-primary/90 transition-colors disabled:opacity-50">
+            <button type="submit" disabled={pin.length !== PASSWORD_LENGTH} className="px-4 py-2 rounded-lg text-sm font-medium bg-primary text-primary-foreground hover:bg-primary/90 transition-colors disabled:opacity-50">
               Создать
             </button>
           </div>

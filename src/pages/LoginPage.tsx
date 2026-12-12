@@ -11,6 +11,7 @@ import { InputOTP, InputOTPGroup, InputOTPSlot } from "@/components/ui/input-otp
 import { formatPhone } from "@/lib/formatPhone";
 import { usePwaInstall } from "@/hooks/usePwaInstall";
 import { isCrmDomain } from "@/hooks/useCrmDomain";
+import { PASSWORD_LENGTH } from "@/lib/password";
 
 type LoginMode = "pin" | "admin";
 type PinStep = "phone" | "code";
@@ -80,7 +81,7 @@ const LoginPage = () => {
   };
 
   const handlePinComplete = useCallback(async (value: string) => {
-    if (value.length !== 4) return;
+    if (value.length < 4) return;
     setLoading(true);
     try {
       const data = await api("/api/auth/pin", {
@@ -236,35 +237,45 @@ const LoginPage = () => {
                     <Lock size={24} className="text-foreground" />
                   </div>
                   <p className="text-sm text-muted-foreground">
-                    Введите ПИН-код для <span className="text-foreground font-medium">{phone}</span>
+                    Введите пароль для <span className="text-foreground font-medium">{phone}</span>
                   </p>
                 </div>
 
                 <div className="flex justify-center">
                   <InputOTP
-                    maxLength={4}
+                    maxLength={PASSWORD_LENGTH}
                     value={pin}
                     onChange={(value) => {
                       setPin(value);
-                      if (value.length === 4) handlePinComplete(value);
+                      if (value.length === PASSWORD_LENGTH) handlePinComplete(value);
                     }}
                     autoFocus
                     disabled={loading}
                   >
                     <InputOTPGroup>
-                      <InputOTPSlot index={0} className="w-14 h-14 text-xl font-bold rounded-xl border" />
-                      <InputOTPSlot index={1} className="w-14 h-14 text-xl font-bold rounded-xl border" />
-                      <InputOTPSlot index={2} className="w-14 h-14 text-xl font-bold rounded-xl border" />
-                      <InputOTPSlot index={3} className="w-14 h-14 text-xl font-bold rounded-xl border" />
+                      <InputOTPSlot index={0} className="w-9 h-12 sm:w-11 sm:h-14 text-lg font-bold border" />
+                      <InputOTPSlot index={1} className="w-9 h-12 sm:w-11 sm:h-14 text-lg font-bold border" />
+                      <InputOTPSlot index={2} className="w-9 h-12 sm:w-11 sm:h-14 text-lg font-bold border" />
+                      <InputOTPSlot index={3} className="w-9 h-12 sm:w-11 sm:h-14 text-lg font-bold border" />
+                      <InputOTPSlot index={4} className="w-9 h-12 sm:w-11 sm:h-14 text-lg font-bold border" />
+                      <InputOTPSlot index={5} className="w-9 h-12 sm:w-11 sm:h-14 text-lg font-bold border" />
+                      <InputOTPSlot index={6} className="w-9 h-12 sm:w-11 sm:h-14 text-lg font-bold border" />
+                      <InputOTPSlot index={7} className="w-9 h-12 sm:w-11 sm:h-14 text-lg font-bold border" />
                     </InputOTPGroup>
                   </InputOTP>
                 </div>
 
-                {loading && (
-                  <div className="flex justify-center">
-                    <Loader2 size={20} className="animate-spin text-muted-foreground" />
-                  </div>
-                )}
+                <button
+                  type="button"
+                  onClick={() => handlePinComplete(pin)}
+                  disabled={loading || pin.length < 4}
+                  className="btn-primary w-full flex items-center justify-center gap-2 disabled:opacity-50"
+                >
+                  {loading ? <><Loader2 size={16} className="animate-spin" /> Вход...</> : "Войти"}
+                </button>
+                <p className="text-center text-xs text-muted-foreground">
+                  Новый пароль ещё не выдали? Введите старый ПИН-код и нажмите «Войти».
+                </p>
               </motion.div>
             )}
           </AnimatePresence>

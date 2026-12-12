@@ -272,8 +272,8 @@ const AdminPartners = () => {
                 <div className="p-4 rounded-lg bg-green-50 border border-green-200">
                   <p className="text-sm font-medium text-green-800 mb-1">✅ Аккаунт партнёра создан!</p>
                   <p className="text-sm text-green-700">Имя: <strong>{approveResult.name}</strong></p>
-                  <p className="text-sm text-green-700">ПИН-код: <strong className="text-lg">{approveResult.pin}</strong></p>
-                  <p className="text-xs text-green-600 mt-2">Сообщите ПИН-код партнёру для входа в систему</p>
+                  <p className="text-sm text-green-700">Пароль: <strong className="text-lg">{approveResult.pin}</strong></p>
+                  <p className="text-xs text-green-600 mt-2">Сообщите пароль партнёру для входа в систему</p>
                 </div>
               )}
 

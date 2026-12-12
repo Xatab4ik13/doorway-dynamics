@@ -11,3 +11,4 @@ Move to Yandex (primary) with Timeweb as standby — switched 04.12.2026.
 - [ ] Switch off the Timeweb App once the standby copy of the site exists.
 - [ ] Deploy "load only what is visible" (code done 04.12.2026) to Yandex: git pull, restart backend, rebuild site; user checks calendar and dashboards.
 - [ ] Optional next: ManagerAssign, ManagerFiles and AvailabilityPage still load up to 1000 requests.
+- [ ] Deploy 8-digit passwords (code done 12.12.2026): git pull, restart backend, rebuild site; then user presses «Выдать новые пароли всем» and hands out the Excel file.
