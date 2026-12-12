@@ -38,7 +38,7 @@ bot.onText(/\/start(.*)/, async (msg, match) => {
       // Confirm session via API
       const res = await fetch(API_URL + '/api/auth/telegram/confirm', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-Internal-Key': require('./loginGuard').internalKey() },
         body: JSON.stringify({ code: param, telegramId }),
       });
 

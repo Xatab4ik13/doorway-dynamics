@@ -11,6 +11,8 @@ const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcrypt');
 const { rejectSpam } = require('./spamGuard');
+const { createPinGuard, isInternalCall } = require('./loginGuard');
+const pinGuard = createPinGuard();
 
 // === Нормализация телефона ===
 function normalizePhone(phone) {
@@ -381,7 +383,13 @@ app.post('/api/auth/pin', async (req, res) => {
     }
 
     if (!pin) return res.status(400).json({ error: 'Введите ПИН-код' });
-    if (user.pin !== pin) return res.status(403).json({ error: 'Неверный ПИН-код' });
+    if (pinGuard.isLocked(phone)) return res.status(429).json({ error: 'Слишком много неверных попыток. Попробуйте через 15 минут.' });
+    if (user.pin !== pin) {
+      pinGuard.fail(phone);
+      console.warn(`Wrong PIN for ${phone}`);
+      return res.status(403).json({ error: 'Неверный ПИН-код' });
+    }
+    pinGuard.success(phone);
 
     const token = jwt.sign(
       { id: user.id, role: user.role, name: user.name },
@@ -411,6 +419,8 @@ app.post('/api/auth/telegram/session', (req, res) => {
 });
 
 app.post('/api/auth/telegram/confirm', async (req, res) => {
+  // Вызывается только ботом; без внутреннего ключа любой мог бы войти под чужим Telegram ID
+  if (!isInternalCall(req)) return res.status(403).json({ error: 'Доступ запрещён' });
   const { code, telegramId } = req.body;
   const session = telegramSessions.get(code);
   if (!session) return res.status(404).json({ error: 'Сессия не найдена' });
