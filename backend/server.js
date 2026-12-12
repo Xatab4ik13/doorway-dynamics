@@ -144,15 +144,35 @@ const upload = multer({
   limits: { fileSize: MAX_UPLOAD_SIZE },
 });
 
-const auth = (req, res, next) => {
+// Отключённый или удалённый аккаунт теряет доступ сразу, а не через 30 дней действия входа
+const activeCache = new Map(); // id -> { active, at }
+const ACTIVE_CACHE_MS = 30 * 1000;
+async function isUserActive(id) {
+  const hit = activeCache.get(id);
+  if (hit && Date.now() - hit.at < ACTIVE_CACHE_MS) return hit.active;
+  const { rows } = await pool.query('SELECT active FROM users WHERE id = $1', [id]);
+  const active = rows.length > 0 && rows[0].active === true;
+  activeCache.set(id, { active, at: Date.now() });
+  return active;
+}
+
+const auth = async (req, res, next) => {
   const token = req.headers.authorization?.split(' ')[1];
   if (!token) return res.status(401).json({ error: 'Нет токена' });
+  let user;
   try {
-    req.user = jwt.verify(token, process.env.JWT_SECRET);
-    next();
+    user = jwt.verify(token, process.env.JWT_SECRET);
   } catch {
-    res.status(401).json({ error: 'Невалидный токен' });
+    return res.status(401).json({ error: 'Невалидный токен' });
   }
+  try {
+    if (!user.id || !(await isUserActive(user.id))) return res.status(401).json({ error: 'Аккаунт отключён' });
+  } catch (err) {
+    console.error('Auth active check error:', err.message);
+    return res.status(500).json({ error: 'Ошибка проверки доступа' });
+  }
+  req.user = user;
+  next();
 };
 
 app.get('/health', async (req, res) => {
@@ -282,16 +302,26 @@ app.use((err, req, res, next) => {
 
 // Admin login (email + password)
 app.post('/api/auth/admin', async (req, res) => {
-  const { email, password } = req.body;
+  const { email, password } = req.body || {};
+  if (typeof email !== 'string' || typeof password !== 'string' || !email || !password) {
+    return res.status(400).json({ error: 'Введите почту и пароль' });
+  }
+  const adminKey = 'admin:' + email.trim().toLowerCase();
+  if (pinGuard.isLocked(adminKey)) return res.status(429).json({ error: 'Слишком много неверных попыток. Попробуйте через 15 минут.' });
   try {
     const { rows } = await pool.query(
       "SELECT * FROM users WHERE LOWER(email) = LOWER($1) AND role = 'admin' AND active = true",
       [email]
     );
-    if (rows.length === 0) return res.status(403).json({ error: 'Неверные данные' });
+    if (rows.length === 0) { pinGuard.fail(adminKey); return res.status(403).json({ error: 'Неверные данные' }); }
     const user = rows[0];
     const match = await bcrypt.compare(password, user.password_hash);
-    if (!match) return res.status(403).json({ error: 'Неверный пароль' });
+    if (!match) {
+      pinGuard.fail(adminKey);
+      console.warn(`LOGIN wrong-admin-password ${new Date().toISOString()} ip=${clientIp(req)}`);
+      return res.status(403).json({ error: 'Неверный пароль' });
+    }
+    pinGuard.success(adminKey);
     logLogin(req, 'admin', user);
     const token = jwt.sign(
       { id: user.id, role: user.role, name: user.name },
@@ -517,6 +547,7 @@ app.put('/api/users/:id', auth, async (req, res) => {
       values
     );
     if (!rows.length) return res.status(404).json({ error: 'Не найден' });
+    activeCache.delete(id);
     res.json(rows[0]);
   } catch (err) {
     console.error('Update user error:', err);
@@ -532,6 +563,7 @@ app.delete('/api/users/:id', auth, async (req, res) => {
       return res.status(403).json({ error: 'Нельзя удалить администратора' });
     }
     await pool.query('DELETE FROM users WHERE id = $1', [req.params.id]);
+    activeCache.delete(req.params.id);
     res.json({ success: true });
   } catch (err) {
     console.error('Delete user error:', err);
