@@ -309,7 +309,8 @@ app.post('/api/auth/admin', async (req, res) => {
   if (typeof email !== 'string' || typeof password !== 'string' || !email || !password) {
     return res.status(400).json({ error: 'Введите почту и пароль' });
   }
-  const adminKey = 'admin:' + email.trim().toLowerCase();
+  // Блокировка считается отдельно для каждого адреса: чужие неверные попытки не закрывают вход самому администратору
+  const adminKey = 'admin:' + email.trim().toLowerCase() + '|' + clientIp(req);
   if (pinGuard.isLocked(adminKey)) return res.status(429).json({ error: 'Слишком много неверных попыток. Попробуйте через 15 минут.' });
   try {
     const { rows } = await pool.query(
