@@ -26,4 +26,11 @@ function rejectSpam(req, res, fakeSuccess) {
   return true;
 }
 
-module.exports = { checkPublicForm, rejectSpam, HONEYPOT_FIELD };
+// Города, в которых работает компания. Заявка с любым другим городом не видна
+// ни в одном списке CRM, но попадает в счётчики дашборда.
+const ALLOWED_CITIES = ['Москва', 'Санкт-Петербург'];
+function isAllowedCity(city) {
+  return ALLOWED_CITIES.includes(city);
+}
+
+module.exports = { checkPublicForm, rejectSpam, isAllowedCity, HONEYPOT_FIELD };

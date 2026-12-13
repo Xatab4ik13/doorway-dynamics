@@ -10,7 +10,7 @@ const multer = require('multer');
 const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcrypt');
-const { rejectSpam } = require('./spamGuard');
+const { rejectSpam, isAllowedCity } = require('./spamGuard');
 const { createPinGuard, isInternalCall } = require('./loginGuard');
 const { PASSWORD_RULE, isValidPassword, generatePassword, samePassword, passwordStamp } = require('./passwords');
 const pinGuard = createPinGuard();
@@ -769,6 +769,9 @@ app.post('/api/requests/public', async (req, res) => {
     if (!client_name || !client_phone || !client_address) {
       return res.status(400).json({ error: 'Заполните обязательные поля' });
     }
+    if (!isAllowedCity(city)) {
+      return res.status(400).json({ error: 'Выберите город: Москва или Санкт-Петербург' });
+    }
     const countResult = await pool.query("SELECT COALESCE(MAX(CAST(SUBSTRING(number FROM 5) AS INTEGER)), 0) AS count FROM requests");
     const number = 'REQ-' + String(parseInt(countResult.rows[0].count) + 1).padStart(3, '0');
 
@@ -802,6 +805,9 @@ app.post('/api/requests', auth, async (req, res) => {
     const { client_name, client_phone: rawPhone, client_address, city, type, work_description, source, comment, extra_name, extra_phone: rawExtraPhone, photos, interior_doors, entrance_doors, partitions, entrance_panels, baseboard_meters, portals, penals, parent_request_id } = req.body;
     const client_phone = normalizePhone(rawPhone) || rawPhone;
     const extra_phone = rawExtraPhone ? (normalizePhone(rawExtraPhone) || rawExtraPhone) : null;
+    if (city && !isAllowedCity(city)) {
+      return res.status(400).json({ error: 'Выберите город: Москва или Санкт-Петербург' });
+    }
     const countResult = await pool.query("SELECT COALESCE(MAX(CAST(SUBSTRING(number FROM 5) AS INTEGER)), 0) AS count FROM requests");
     const number = 'REQ-' + String(parseInt(countResult.rows[0].count) + 1).padStart(3, '0');
 
@@ -949,6 +955,10 @@ app.put('/api/requests/:id', auth, async (req, res) => {
     const current = await pool.query('SELECT * FROM requests WHERE id = $1', [id]);
     if (current.rows.length === 0) return res.status(404).json({ error: 'Заявка не найдена' });
     const request = current.rows[0];
+
+    if (updates.city && updates.city !== request.city && !isAllowedCity(updates.city)) {
+      return res.status(400).json({ error: 'Выберите город: Москва или Санкт-Петербург' });
+    }
 
     // Partners can edit their own requests (client info fields only)
     if (role === 'partner') {
