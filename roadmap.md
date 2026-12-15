@@ -19,3 +19,9 @@ Notifications rework (TZ 15.12.2026): PUSH only, SMS and Telegram removed.
 - [ ] User deploys to Yandex: git pull, npm install, pm2 restart primedoor-api, pm2 delete primedoor-bot.
 - [ ] Waits on user: Apple key (.p8, Key ID, Team ID) and Firebase service account JSON on the server; APNs/FCM delivery is untested against real services until then.
 - [ ] Waits on user: iOS/Android apps do not exist in this project; delivery to phones can be checked only once they call /api/push/register.
+
+Offline sync support for the iOS app (16.12.2026): Idempotency-Key, X-Expected-Updated-At, executor access checks, attachment merge.
+
+- [x] Backend code, tests, docs/sync-api.md.
+- [ ] User deploys to Yandex: git pull, run backend/migrations/sync_versions.sql as postgres, pm2 restart, rebuild site (comment "(изменён)" label depends on it).
+- [ ] Untested against a real database and the real iOS app; verify after deploy with the curl checks given in chat.

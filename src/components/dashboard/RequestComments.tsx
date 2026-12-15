@@ -124,7 +124,7 @@ const RequestComments = ({ requestId, currentUserId, currentUserRole, defaultSta
                   {c.author_role ? ` · ${roleLabels[c.author_role] || c.author_role}` : ""}
                   {" · "}
                   {formatDateTime(c.created_at)}
-                  {c.updated_at ? " (изменён)" : ""}
+                  {c.updated_at && new Date(c.updated_at).getTime() - new Date(c.created_at).getTime() > 1000 ? " (изменён)" : ""}
                 </p>
                 {canModify(c) && editingId !== c.id && (
                   <div className="flex items-center gap-1 shrink-0">

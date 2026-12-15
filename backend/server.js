@@ -33,6 +33,8 @@ function normalizePhone(phone) {
 // === Уведомления: только PUSH (Web Push, APNs, FCM). SMS и Telegram не используются ===
 const { createPush, validateDevice } = require('./push');
 const { requestUpdateEvents } = require('./requestEvents');
+// Офлайн-синхронизация: повтор по Idempotency-Key, версия по X-Expected-Updated-At
+const { createIdempotency, uploadObjectName, readExpectedVersion, isStale, fail, BAD_VERSION, versionConflict, executorProblem, mergePhotos } = require('./syncGuard');
 
 const statusLabels = {
   new: 'Новая',
@@ -106,6 +108,35 @@ app.use(express.json());
 
 const pool = new Pool({ connectionString: process.env.DATABASE_URL });
 let hasClosedAtColumn = false;
+
+const idempotency = createIdempotency({ pool });
+const idem = idempotency.middleware;
+(async () => {
+  try {
+    await idempotency.ensureTable();
+    await idempotency.cleanup();
+    setInterval(() => idempotency.cleanup().catch(() => {}), 24 * 60 * 60 * 1000).unref();
+  } catch (err) {
+    console.error('Idempotency table error:', err.message);
+  }
+})();
+
+// Проверка версии и сохранение идут в одной транзакции со строкой под блокировкой.
+// fn возвращает fail(status, body) для отказа — тогда ничего не сохраняется.
+async function withTx(fn) {
+  const db = await pool.connect();
+  try {
+    await db.query('BEGIN');
+    const out = await fn(db);
+    await db.query(out && out.fail ? 'ROLLBACK' : 'COMMIT');
+    return out;
+  } catch (err) {
+    try { await db.query('ROLLBACK'); } catch {}
+    throw err;
+  } finally {
+    db.release();
+  }
+}
 const REPORT_TIMEZONE = 'Europe/Moscow';
 
 function dateFilterExpr(column) {
@@ -188,12 +219,12 @@ function buildFileUrl(req, key) {
   return base.replace(/\/$/, '') + '/api/files/' + key.split('/').map(encodeURIComponent).join('/');
 }
 
-app.post('/api/upload', auth, upload.single('file'), async (req, res) => {
+app.post('/api/upload', auth, upload.single('file'), idem, async (req, res) => {
   try {
     if (!req.file) return res.status(400).json({ error: 'Файл не передан' });
     const ext = req.file.originalname.split('.').pop();
     const folder = req.body.folder || 'uploads';
-    const key = folder + '/' + crypto.randomUUID() + '.' + ext;
+    const key = folder + '/' + uploadObjectName(req.user.id, req.idempotencyKey) + '.' + ext;
     await s3.send(new PutObjectCommand({
       Bucket: process.env.S3_BUCKET,
       Key: key,
@@ -759,7 +790,7 @@ app.post('/api/requests/public', async (req, res) => {
 });
 
 // Создать заявку (из кабинета)
-app.post('/api/requests', auth, async (req, res) => {
+app.post('/api/requests', auth, idem, async (req, res) => {
   try {
     const { client_name, client_phone: rawPhone, client_address, city, type, work_description, source, comment, extra_name, extra_phone: rawExtraPhone, photos, interior_doors, entrance_doors, partitions, entrance_panels, baseboard_meters, portals, penals, parent_request_id } = req.body;
     const client_phone = normalizePhone(rawPhone) || rawPhone;
@@ -785,8 +816,8 @@ app.post('/api/requests', auth, async (req, res) => {
     if (parent_request_id) {
       try {
         await pool.query(
-          `INSERT INTO request_comments (request_id, author_id, author_name, author_role, stage, text, created_at)
-           SELECT $1, author_id, author_name, author_role, stage, text, created_at
+          `INSERT INTO request_comments (request_id, author_id, author_name, author_role, stage, text, created_at, updated_at)
+           SELECT $1, author_id, author_name, author_role, stage, text, created_at, COALESCE(updated_at, created_at)
            FROM request_comments WHERE request_id = $2 ORDER BY created_at ASC`,
           [req_data.id, parent_request_id]
         );
@@ -806,8 +837,9 @@ app.post('/api/requests', auth, async (req, res) => {
           const own = Array.isArray(req_data.photos) ? req_data.photos : [];
           const ownUrls = new Set(own.map((p) => p && p.url));
           const merged = [...inherited.filter((p) => !ownUrls.has(p.url)), ...own];
-          const upd = await pool.query('UPDATE requests SET photos = $1::jsonb WHERE id = $2 RETURNING photos', [JSON.stringify(merged), req_data.id]);
+          const upd = await pool.query('UPDATE requests SET photos = $1::jsonb WHERE id = $2 RETURNING photos, updated_at', [JSON.stringify(merged), req_data.id]);
           req_data.photos = upd.rows[0].photos;
+          req_data.updated_at = upd.rows[0].updated_at;
         }
       } catch (e) {
         console.error('Copy photos error:', e.message);
@@ -895,40 +927,57 @@ async function bridgeAutoSyncToDoorium(updated) {
 
 }
 
-app.put('/api/requests/:id', auth, async (req, res) => {
+app.put('/api/requests/:id', auth, idem, async (req, res) => {
   try {
     const { id } = req.params;
-    const updates = req.body;
+    const updates = { ...req.body };
+    delete updates.updated_at; // версию ведёт сервер
     const role = req.user.role;
+    const expected = readExpectedVersion(req);
+    if (expected === false) return res.status(400).json(BAD_VERSION.fail[1]);
 
-    // Загружаем текущую заявку
-    const current = await pool.query('SELECT * FROM requests WHERE id = $1', [id]);
-    if (current.rows.length === 0) return res.status(404).json({ error: 'Заявка не найдена' });
+    const out = await withTx(async (db) => {
+    // Загружаем текущую заявку под блокировкой: проверки ниже и сохранение видят одно состояние
+    const current = await db.query('SELECT * FROM requests WHERE id = $1 FOR UPDATE', [id]);
+    if (current.rows.length === 0) return fail(404, { error: 'Заявка не найдена' });
     const request = current.rows[0];
 
     if (updates.city && updates.city !== request.city && !isAllowedCity(updates.city)) {
-      return res.status(400).json({ error: 'Выберите город: Москва или Санкт-Петербург' });
+      return fail(400, { error: 'Выберите город: Москва или Санкт-Петербург' });
     }
 
     // Partners can edit their own requests (client info fields only)
     if (role === 'partner') {
       if (request.partner_id !== req.user.id) {
-        return res.status(403).json({ error: 'Нет доступа к этой заявке' });
+        return fail(403, { error: 'Нет доступа к этой заявке' });
       }
       const partnerAllowed = ['client_name', 'client_phone', 'client_address', 'city', 'extra_name', 'extra_phone', 'work_description', 'interior_doors', 'entrance_doors', 'partitions', 'entrance_panels', 'baseboard_meters', 'portals', 'penals', 'photos'];
       const forbidden = Object.keys(updates).filter(k => !partnerAllowed.includes(k));
       if (forbidden.length > 0) {
-        return res.status(403).json({ error: `Партнёрам недоступно изменение: ${forbidden.join(', ')}` });
+        return fail(403, { error: `Партнёрам недоступно изменение: ${forbidden.join(', ')}` });
       }
     }
 
     // Ограничение: исполнители могут менять только agreed_date, status_comment, photos
     const executorAllowed = ['agreed_date', 'status_comment', 'photos', 'status', 'notes', 'amount', 'accepted_at'];
     if (['measurer', 'installer'].includes(role)) {
+      // Заявку могли переназначить, пока исполнитель был без связи
+      if (!canViewRequest(req.user, request)) return executorProblem(req.user, request, canViewRequest);
       const forbidden = Object.keys(updates).filter(k => !executorAllowed.includes(k));
       if (forbidden.length > 0) {
-        return res.status(403).json({ error: `Вам недоступно изменение: ${forbidden.join(', ')}` });
+        return fail(403, { error: `Вам недоступно изменение: ${forbidden.join(', ')}` });
       }
+    }
+
+    // Версия устарела — отдаём актуальную заявку и ничего не перезаписываем
+    if (isStale(expected, request)) return versionConflict(request);
+    const cancelledForExecutor = executorProblem(req.user, request, canViewRequest);
+    if (cancelledForExecutor) return cancelledForExecutor;
+
+    // Исполнитель и партнёр файлы только добавляют (удаляет администратор): вложения,
+    // которых нет в присланном списке, остаются — список с телефона мог устареть
+    if (Array.isArray(updates.photos) && !['admin', 'manager'].includes(role)) {
+      updates.photos = mergePhotos(request.photos, updates.photos);
     }
 
     // Admin and manager can edit ALL fields without restriction
@@ -970,7 +1019,7 @@ app.put('/api/requests/:id', auth, async (req, res) => {
     if (role === 'measurer' && request.type === 'measurement' && updates.status && ['pending', 'client_refused'].includes(updates.status)) {
       const trimmedComment = typeof updates.status_comment === 'string' ? updates.status_comment.trim() : '';
       if (!trimmedComment) {
-        return res.status(400).json({ error: 'Для этого статуса нужен комментарий' });
+        return fail(400, { error: 'Для этого статуса нужен комментарий' });
       }
       updates.status_comment = trimmedComment;
     }
@@ -979,8 +1028,10 @@ app.put('/api/requests/:id', auth, async (req, res) => {
     if (updates.status && updates.status !== request.status) {
       if (['admin', 'manager'].includes(role) || ['measurer', 'installer'].includes(role)) {
         if (!isValidTransition(request.type, request.status, updates.status, role)) {
-          return res.status(400).json({
-            error: `Невозможен переход из "${statusLabels[request.status]}" в "${statusLabels[updates.status]}" для типа "${typeLabels[request.type]}"`
+          return fail(409, {
+            error: `Невозможен переход из "${statusLabels[request.status]}" в "${statusLabels[updates.status]}" для типа "${typeLabels[request.type]}"`,
+            code: 'status_conflict',
+            current: request,
           });
         }
       }
@@ -1018,14 +1069,17 @@ app.put('/api/requests/:id', auth, async (req, res) => {
       }
       idx++;
     }
-    if (fields.length === 0) return res.status(400).json({ error: 'Нет данных для обновления' });
+    if (fields.length === 0) return fail(400, { error: 'Нет данных для обновления' });
 
     values.push(id);
-    const result = await pool.query(
+    const result = await db.query(
       `UPDATE requests SET ${fields.join(', ')} WHERE id = $${idx} RETURNING *`,
       values
     );
-    const updated = result.rows[0];
+    return { request, updated: result.rows[0] };
+    });
+    if (out.fail) return res.status(out.fail[0]).json(out.fail[1]);
+    const { request, updated } = out;
 
     // Мост в Doorium — сразу после сохранения, до уведомлений
     await bridgeAutoSyncToDoorium(updated);
@@ -1043,8 +1097,9 @@ app.put('/api/requests/:id', auth, async (req, res) => {
 // === Комментарии к заявкам ===
 const COMMENT_STAGES = ['measurement', 'installation', 'general'];
 
-async function loadRequestForComment(id) {
-  const { rows } = await pool.query('SELECT id, partner_id, measurer_id, installer_id, installer_2_id, installer_3_id, installer_4_id, number FROM requests WHERE id = $1', [id]);
+// db + share: читаем внутри транзакции и держим заявку от переназначения до конца сохранения
+async function loadRequestForComment(id, db = pool, share = false) {
+  const { rows } = await db.query(`SELECT id, status, partner_id, measurer_id, installer_id, installer_2_id, installer_3_id, installer_4_id, number FROM requests WHERE id = $1${share ? ' FOR SHARE' : ''}`, [id]);
   return rows[0] || null;
 }
 
@@ -1090,11 +1145,13 @@ app.get('/api/requests/:id/comments', auth, async (req, res) => {
 });
 
 // Добавить комментарий
-app.post('/api/requests/:id/comments', auth, async (req, res) => {
+app.post('/api/requests/:id/comments', auth, idem, async (req, res) => {
   try {
     const request = await loadRequestForComment(req.params.id);
     if (!request) return res.status(404).json({ error: 'Заявка не найдена' });
     if (!canViewRequest(req.user, request)) return res.status(403).json({ error: 'Нет доступа' });
+    const problem = executorProblem(req.user, request, canViewRequest);
+    if (problem) return res.status(problem.fail[0]).json(problem.fail[1]);
 
     const text = typeof req.body.text === 'string' ? req.body.text.trim() : '';
     if (!text) return res.status(400).json({ error: 'Комментарий пустой' });
@@ -1113,41 +1170,57 @@ app.post('/api/requests/:id/comments', auth, async (req, res) => {
   }
 });
 
-// Редактировать комментарий (свой — любой автор, чужой — админ/менеджер)
-app.put('/api/comments/:commentId', auth, async (req, res) => {
+// Права на изменение/удаление комментария: свой — автор, чужой — админ/менеджер;
+// исполнитель — только пока заявка назначена ему и не отменена.
+async function lockCommentForWrite(db, req, deniedText) {
+  const { rows: found } = await db.query('SELECT * FROM request_comments WHERE id = $1 FOR UPDATE', [req.params.commentId]);
+  if (!found.length) return fail(404, { error: 'Комментарий не найден' });
+  const comment = found[0];
+  const isOwner = comment.author_id && comment.author_id === req.user.id;
+  if (!isOwner && !['admin', 'manager'].includes(req.user.role)) return fail(403, { error: deniedText });
+  if (['measurer', 'installer'].includes(req.user.role)) {
+    const problem = executorProblem(req.user, await loadRequestForComment(comment.request_id, db, true), canViewRequest);
+    if (problem) return problem;
+  }
+  const expected = readExpectedVersion(req);
+  if (expected === false) return BAD_VERSION;
+  if (isStale(expected, comment)) return versionConflict(comment);
+  return { comment };
+}
+
+// Редактировать комментарий
+app.put('/api/comments/:commentId', auth, idem, async (req, res) => {
   try {
-    const { rows: found } = await pool.query('SELECT * FROM request_comments WHERE id = $1', [req.params.commentId]);
-    if (!found.length) return res.status(404).json({ error: 'Комментарий не найден' });
-    const comment = found[0];
-    const isOwner = comment.author_id && comment.author_id === req.user.id;
-    if (!isOwner && !['admin', 'manager'].includes(req.user.role)) {
-      return res.status(403).json({ error: 'Можно редактировать только свои комментарии' });
-    }
-    const text = typeof req.body.text === 'string' ? req.body.text.trim() : '';
-    if (!text) return res.status(400).json({ error: 'Комментарий пустой' });
-    const stage = COMMENT_STAGES.includes(req.body.stage) ? req.body.stage : comment.stage;
-    const { rows } = await pool.query(
-      'UPDATE request_comments SET text = $1, stage = $2, updated_at = NOW() WHERE id = $3 RETURNING *',
-      [text, stage, req.params.commentId]
-    );
-    res.json(rows[0]);
+    const out = await withTx(async (db) => {
+      const locked = await lockCommentForWrite(db, req, 'Можно редактировать только свои комментарии');
+      if (locked.fail) return locked;
+      const text = typeof req.body.text === 'string' ? req.body.text.trim() : '';
+      if (!text) return fail(400, { error: 'Комментарий пустой' });
+      const stage = COMMENT_STAGES.includes(req.body.stage) ? req.body.stage : locked.comment.stage;
+      const { rows } = await db.query(
+        'UPDATE request_comments SET text = $1, stage = $2, updated_at = NOW() WHERE id = $3 RETURNING *',
+        [text, stage, req.params.commentId]
+      );
+      return { row: rows[0] };
+    });
+    if (out.fail) return res.status(out.fail[0]).json(out.fail[1]);
+    res.json(out.row);
   } catch (err) {
     console.error('Update comment error:', err);
     res.status(500).json({ error: 'Ошибка обновления комментария: ' + err.message });
   }
 });
 
-// Удалить комментарий (свой — любой автор, чужой — админ/менеджер)
-app.delete('/api/comments/:commentId', auth, async (req, res) => {
+// Удалить комментарий
+app.delete('/api/comments/:commentId', auth, idem, async (req, res) => {
   try {
-    const { rows: found } = await pool.query('SELECT * FROM request_comments WHERE id = $1', [req.params.commentId]);
-    if (!found.length) return res.status(404).json({ error: 'Комментарий не найден' });
-    const comment = found[0];
-    const isOwner = comment.author_id && comment.author_id === req.user.id;
-    if (!isOwner && !['admin', 'manager'].includes(req.user.role)) {
-      return res.status(403).json({ error: 'Можно удалять только свои комментарии' });
-    }
-    await pool.query('DELETE FROM request_comments WHERE id = $1', [req.params.commentId]);
+    const out = await withTx(async (db) => {
+      const locked = await lockCommentForWrite(db, req, 'Можно удалять только свои комментарии');
+      if (locked.fail) return locked;
+      await db.query('DELETE FROM request_comments WHERE id = $1', [req.params.commentId]);
+      return {};
+    });
+    if (out.fail) return res.status(out.fail[0]).json(out.fail[1]);
     res.json({ success: true });
   } catch (err) {
     console.error('Delete comment error:', err);
@@ -1251,10 +1324,16 @@ app.get('/api/estimates/:id', auth, async (req, res) => {
   }
 });
 
-app.post('/api/estimates', auth, async (req, res) => {
+app.post('/api/estimates', auth, idem, async (req, res) => {
   try {
     const { client_name, client_phone, client_address, city, items, discount, total, request_id } = req.body;
-    const countResult = await pool.query('SELECT COUNT(*) FROM estimates');
+    // Исполнитель привязывает смету только к заявке, которая сейчас назначена ему и не отменена
+    if (request_id && ['measurer', 'installer'].includes(req.user.role)) {
+      const problem = executorProblem(req.user, await loadRequestForComment(request_id), canViewRequest);
+      if (problem) return res.status(problem.fail[0]).json(problem.fail[1]);
+    }
+    // Номер — следующий после наибольшего: после удаления сметы счёт по количеству выдавал уже занятый номер
+    const countResult = await pool.query("SELECT COALESCE(MAX(CAST(SUBSTRING(number FROM 5) AS INTEGER)), 0) AS count FROM estimates WHERE number ~ '^EST-[0-9]+$'");
     const number = 'EST-' + String(parseInt(countResult.rows[0].count) + 1).padStart(3, '0');
     const { rows } = await pool.query(
       `INSERT INTO estimates (number, client_name, client_phone, client_address, city, items, discount, total, created_by, request_id)
@@ -1268,29 +1347,51 @@ app.post('/api/estimates', auth, async (req, res) => {
   }
 });
 
-app.put('/api/estimates/:id', auth, async (req, res) => {
+// Смету исполнитель меняет и удаляет только свою; версия проверяется под блокировкой строки
+async function lockEstimateForWrite(db, req) {
+  const { rows } = await db.query('SELECT * FROM estimates WHERE id = $1 FOR UPDATE', [req.params.id]);
+  if (!rows[0]) return { estimate: null };
+  if ((req.user.role === 'measurer' || req.user.role === 'installer') && rows[0].created_by !== req.user.id) {
+    return fail(403, { error: 'Нет доступа' });
+  }
+  const expected = readExpectedVersion(req);
+  if (expected === false) return BAD_VERSION;
+  if (isStale(expected, rows[0])) return versionConflict(rows[0]);
+  return { estimate: rows[0] };
+}
+
+app.put('/api/estimates/:id', auth, idem, async (req, res) => {
   try {
-    const existing = await pool.query('SELECT * FROM estimates WHERE id = $1', [req.params.id]);
-    if (!existing.rows[0]) return res.status(404).json({ error: 'Смета не найдена' });
-    if ((req.user.role === 'measurer' || req.user.role === 'installer') && existing.rows[0].created_by !== req.user.id) {
-      return res.status(403).json({ error: 'Нет доступа' });
-    }
-    const { client_name, client_phone, client_address, city, items, discount, total } = req.body;
-    const { rows } = await pool.query(
-      `UPDATE estimates SET client_name = $1, client_phone = $2, client_address = $3, city = $4,
-       items = $5, discount = $6, total = $7 WHERE id = $8 RETURNING *`,
-      [client_name, client_phone || null, client_address || null, city || null, JSON.stringify(items || []), discount || 0, total || 0, req.params.id]
-    );
-    res.json(rows[0]);
+    const out = await withTx(async (db) => {
+      const locked = await lockEstimateForWrite(db, req);
+      if (locked.fail) return locked;
+      if (!locked.estimate) return fail(404, { error: 'Смета не найдена' });
+      const { client_name, client_phone, client_address, city, items, discount, total } = req.body;
+      const { rows } = await db.query(
+        `UPDATE estimates SET client_name = $1, client_phone = $2, client_address = $3, city = $4,
+         items = $5, discount = $6, total = $7, updated_at = NOW() WHERE id = $8 RETURNING *`,
+        [client_name, client_phone || null, client_address || null, city || null, JSON.stringify(items || []), discount || 0, total || 0, req.params.id]
+      );
+      return { row: rows[0] };
+    });
+    if (out.fail) return res.status(out.fail[0]).json(out.fail[1]);
+    res.json(out.row);
   } catch (err) {
     console.error('Update estimate error:', err);
     res.status(500).json({ error: 'Ошибка обновления сметы' });
   }
 });
 
-app.delete('/api/estimates/:id', auth, async (req, res) => {
+app.delete('/api/estimates/:id', auth, idem, async (req, res) => {
   try {
-    await pool.query('DELETE FROM estimates WHERE id = $1', [req.params.id]);
+    const out = await withTx(async (db) => {
+      const locked = await lockEstimateForWrite(db, req);
+      if (locked.fail) return locked;
+      // Уже удалённая смета — не ошибка: повторное удаление отвечает так же
+      if (locked.estimate) await db.query('DELETE FROM estimates WHERE id = $1', [req.params.id]);
+      return {};
+    });
+    if (out.fail) return res.status(out.fail[0]).json(out.fail[1]);
     res.json({ success: true });
   } catch (err) {
     console.error('Delete estimate error:', err);
@@ -1300,27 +1401,32 @@ app.delete('/api/estimates/:id', auth, async (req, res) => {
 
 
 // DELETE request (admin only)
-app.delete("/api/requests/:id", auth, async (req, res) => {
+app.delete("/api/requests/:id", auth, idem, async (req, res) => {
   try {
     if (req.user.role !== "admin") {
       return res.status(403).json({ error: "Только администратор может удалять заявки" });
     }
     const { id } = req.params;
-    // Fetch request before deleting to check for external_id (bridge blacklist)
-    const existing = await pool.query("SELECT id, external_id, external_system FROM requests WHERE id = $1", [id]);
-    if (existing.rows.length === 0) {
-      return res.status(404).json({ error: "Заявка не найдена" });
-    }
-    const req_data = existing.rows[0];
-    // If this is a Doorium-linked request, add to bridge_rejected blacklist
-    if (req_data.external_id && req_data.external_system) {
-      await pool.query(
-        `INSERT INTO bridge_rejected (external_id, external_system) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
-        [req_data.external_id, req_data.external_system]
-      );
-      console.log(`Bridge blacklist: added ${req_data.external_system}/${req_data.external_id}`);
-    }
-    await pool.query("DELETE FROM requests WHERE id = $1", [id]);
+    const expected = readExpectedVersion(req);
+    if (expected === false) return res.status(400).json(BAD_VERSION.fail[1]);
+    const out = await withTx(async (db) => {
+      // Fetch request before deleting to check for external_id (bridge blacklist)
+      const existing = await db.query("SELECT * FROM requests WHERE id = $1 FOR UPDATE", [id]);
+      if (existing.rows.length === 0) return fail(404, { error: "Заявка не найдена" });
+      const req_data = existing.rows[0];
+      if (isStale(expected, req_data)) return versionConflict(req_data);
+      // If this is a Doorium-linked request, add to bridge_rejected blacklist
+      if (req_data.external_id && req_data.external_system) {
+        await db.query(
+          `INSERT INTO bridge_rejected (external_id, external_system) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
+          [req_data.external_id, req_data.external_system]
+        );
+        console.log(`Bridge blacklist: added ${req_data.external_system}/${req_data.external_id}`);
+      }
+      await db.query("DELETE FROM requests WHERE id = $1", [id]);
+      return {};
+    });
+    if (out.fail) return res.status(out.fail[0]).json(out.fail[1]);
     res.json({ success: true });
   } catch (err) {
     console.error("Delete request error:", err);
