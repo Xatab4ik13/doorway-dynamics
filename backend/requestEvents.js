@@ -35,9 +35,9 @@ function requestUpdateEvents(before, after, actorRole, labels = {}) {
     seen.add(userId);
     out.push({ userId, event, title, body, url, ...base });
   };
-  const toRoles = (roles, event, title, body) => {
-    out.push({ roles, event, title, body, url: `/admin/requests?search=${encodeURIComponent(after.number)}`, ...base });
-  };
+  // Менеджерам и администраторам тоже одно уведомление за сохранение: причины собираются и объединяются в конце
+  const roleReasons = [];
+  const toRoles = (roles, event, title, body) => { roleReasons.push({ roles, event, title, body }); };
 
   const installersAfter = installersOf(after);
   const installersBefore = installersOf(before);
@@ -56,7 +56,9 @@ function requestUpdateEvents(before, after, actorRole, labels = {}) {
   // Новый замерщик
   const measurerAfter = id(after.measurer_id);
   if (measurerAfter && measurerAfter !== id(before.measurer_id)) {
-    toUser(measurerAfter, 'measurement_assigned', 'Новая заявка на замер', place, `/measurer?highlight=${after.id}`);
+    // если дата замера уже стоит (в том числе назначена этим же сохранением) — она входит в уведомление
+    toUser(measurerAfter, 'measurement_assigned', 'Новая заявка на замер',
+      time(after.agreed_date) === null ? place : `${place}, дата: ${dateStr}`, `/measurer?highlight=${after.id}`);
   }
 
   // Новые монтажники: только те, кого не было ни в одном из четырёх мест бригады
@@ -92,8 +94,14 @@ function requestUpdateEvents(before, after, actorRole, labels = {}) {
 
   // Работа завершена → менеджерам и администраторам
   if (['measurement_done', 'closed'].includes(after.status) && before.status !== after.status) {
-    toRoles(['admin', 'manager'], 'work_done', 'Работа завершена',
-      `Заявка ${after.number} — ${typeLabels[after.type] || after.type}, ${statusLabels[after.status] || after.status}`);
+    // завершение работы важнее даты: оно идёт заголовком, дата дописывается в текст
+    roleReasons.unshift({ roles: ['admin', 'manager'], event: 'work_done', title: 'Работа завершена',
+      body: `Заявка ${after.number} — ${typeLabels[after.type] || after.type}, ${statusLabels[after.status] || after.status}` });
+  }
+  if (roleReasons.length > 0) {
+    const [main, ...rest] = roleReasons;
+    const body = [main.body, ...rest.map((r) => `${r.title.toLowerCase()}: ${dateStr}`)].join(', ');
+    out.push({ roles: main.roles, event: main.event, title: main.title, body, url: `/admin/requests?search=${encodeURIComponent(after.number)}`, ...base });
   }
 
   // Смена статуса → партнёру

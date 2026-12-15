@@ -7,8 +7,13 @@ const jwt = require('jsonwebtoken');
 const PLATFORMS = ['ios', 'android'];
 const ENVIRONMENTS = ['sandbox', 'production'];
 const DEFAULT_APP_ID = 'ru.primedoor.field';
-const MAX_ATTEMPTS = 3;
-const RETRY_WAIT_MS = [1000, 3000];
+// Повторы при временных сбоях. Apple и Google просят не повторять сразу: ждать указанное в Retry-After,
+// иначе увеличивать паузу с каждой попыткой и добавлять случайный разброс, чтобы повторы не шли залпом.
+const MAX_ATTEMPTS = 4;
+const RETRY_WAIT_MS = [10 * 1000, 30 * 1000, 90 * 1000];
+const RETRY_429_MIN_MS = 60 * 1000; // «слишком много запросов» без Retry-After — не раньше чем через минуту
+const RETRY_AFTER_MAX_MS = 10 * 60 * 1000;
+const RETRY_JITTER = 0.2;
 const LOG_KEEP_DAYS = 90;
 
 // --- Формат сообщений (общий вид: { title, body, url, data: { event, request_id, request_number, role } }) ---
@@ -54,6 +59,24 @@ function classify(channel, status, reason = '') {
   return 'failed';
 }
 
+// Retry-After приходит числом секунд или датой → миллисекунды (0, если заголовка нет или он не разобран)
+function parseRetryAfter(value) {
+  if (value === undefined || value === null || value === '') return 0;
+  const v = Array.isArray(value) ? value[0] : value;
+  const seconds = Number(v);
+  if (Number.isFinite(seconds)) return Math.max(0, seconds * 1000);
+  const at = Date.parse(v);
+  return Number.isNaN(at) ? 0 : Math.max(0, at - Date.now());
+}
+
+// Пауза перед попыткой № attempt + 1. Разброс только вверх: раньше срока из Retry-After не повторяем
+function retryDelayMs(attempt, status, retryAfterMs = 0, random = Math.random) {
+  let ms = RETRY_WAIT_MS[Math.min(attempt, RETRY_WAIT_MS.length) - 1];
+  if (status === 429) ms = Math.max(ms, RETRY_429_MIN_MS);
+  if (retryAfterMs > 0) ms = Math.max(ms, Math.min(retryAfterMs, RETRY_AFTER_MAX_MS));
+  return Math.round(ms * (1 + random() * RETRY_JITTER));
+}
+
 // --- Проверка данных устройства от мобильного приложения ---
 
 function validateDevice(body) {
@@ -91,14 +114,15 @@ function apnsRequest({ host, deviceToken, providerToken, topic, payload }) {
       'apns-priority': '10',
     });
     let status = 0;
+    let retryAfter = 0;
     let text = '';
     req.setEncoding('utf8');
-    req.on('response', (headers) => { status = Number(headers[':status']) || 0; });
+    req.on('response', (headers) => { status = Number(headers[':status']) || 0; retryAfter = parseRetryAfter(headers['retry-after']); });
     req.on('data', (chunk) => { text += chunk; });
     req.on('end', () => {
       let reason = '';
       try { reason = JSON.parse(text).reason || ''; } catch (_) {}
-      finish({ status, reason });
+      finish({ status, reason, retryAfter });
     });
     req.on('error', (err) => finish({ status: 0, reason: err.message }));
     req.setTimeout(10000, () => { try { req.close(); } catch (_) {} finish({ status: 0, reason: 'timeout' }); });
@@ -163,7 +187,7 @@ function createPush({ pool, webpush, env = process.env, fetchImpl = (...a) => fe
         );
         return { status: 201 };
       } catch (err) {
-        return { status: err.statusCode || 0, reason: err.body || err.message };
+        return { status: err.statusCode || 0, reason: err.body || err.message, retryAfter: parseRetryAfter(err.headers && err.headers['retry-after']) };
       }
     }
     if (target.channel === 'ios') {
@@ -186,7 +210,7 @@ function createPush({ pool, webpush, env = process.env, fetchImpl = (...a) => fe
       const body = await res.json().catch(() => ({}));
       const details = (body.error && body.error.details) || [];
       const code = (details.find((d) => d.errorCode) || {}).errorCode || (body.error && body.error.status) || '';
-      return { status: res.status, reason: code };
+      return { status: res.status, reason: code, retryAfter: parseRetryAfter(res.headers && res.headers.get && res.headers.get('retry-after')) };
     } catch (err) {
       return { status: 0, reason: err.message };
     }
@@ -204,24 +228,25 @@ function createPush({ pool, webpush, env = process.env, fetchImpl = (...a) => fe
   }
 
   // Отправка на одно устройство с повторами при временных ошибках
-  async function deliver(user, target, msg) {
+  async function deliver(user, target, msg, maxAttempts) {
     if (target.channel === 'web' && !webReady) return { channel: 'web', status: 'not_configured' };
     if (target.channel === 'ios' && !apnsConfigured()) return { channel: 'ios', status: 'not_configured' };
     if (target.channel === 'android' && !fcmConfigured()) return { channel: 'android', status: 'not_configured' };
     let attempts = 0;
     let last = {};
     let verdict = 'failed';
-    while (attempts < MAX_ATTEMPTS) {
+    while (attempts < maxAttempts) {
       attempts += 1;
       last = await attempt(target, msg, user.role, attempts > 1);
       verdict = classify(target.channel, last.status, last.reason);
-      if (verdict !== 'retry' || attempts >= MAX_ATTEMPTS) break;
-      await wait(RETRY_WAIT_MS[attempts - 1] || 3000);
+      if (verdict !== 'retry' || attempts >= maxAttempts) break;
+      await wait(retryDelayMs(attempts, last.status, last.retryAfter));
     }
     if (verdict === 'invalid') {
       try {
         if (target.channel === 'web') await pool.query('DELETE FROM push_subscriptions WHERE endpoint = $1', [target.endpoint]);
-        else await pool.query('UPDATE push_devices SET active = false, updated_at = NOW() WHERE id = $1', [target.id]);
+        // отключаем только тот токен, на который пришёл отказ: если устройство за это время прислало новый, он остаётся рабочим
+        else await pool.query('UPDATE push_devices SET active = false, updated_at = NOW() WHERE id = $1 AND push_token = $2', [target.id, target.push_token]);
       } catch (err) {
         console.error('Push token cleanup error:', err.message);
       }
@@ -231,57 +256,85 @@ function createPush({ pool, webpush, env = process.env, fetchImpl = (...a) => fe
     return { channel: target.channel, status, attempts, error };
   }
 
-  // users: [{ id, role }] — только активные сотрудники
-  async function sendToActiveUsers(users, msg) {
-    const results = [];
-    for (const user of users) {
+  // Все устройства одного сотрудника. Отправки идут одновременно, и сбой одной не останавливает остальные
+  async function sendToUser(user, msg, maxAttempts) {
+    let targets;
+    try {
       const [subs, devices] = await Promise.all([
         pool.query('SELECT endpoint, keys_p256dh, keys_auth FROM push_subscriptions WHERE user_id = $1', [user.id]),
         pool.query('SELECT id, platform, push_token, environment, app_id FROM push_devices WHERE user_id = $1 AND active = true', [user.id]),
       ]);
-      const targets = [
+      targets = [
         ...subs.rows.map((r) => ({ channel: 'web', ...r })),
         ...devices.rows.map((r) => ({ channel: r.platform, ...r })),
       ];
-      if (targets.length === 0) {
-        await log(user.id, null, msg, 'no_devices', 0, null);
-        results.push({ user_id: user.id, channel: null, status: 'no_devices' });
-        continue;
-      }
-      for (const target of targets) {
-        const r = await deliver(user, target, msg);
-        await log(user.id, r.channel, msg, r.status, r.attempts || 0, r.error);
-        results.push({ user_id: user.id, ...r });
-      }
+    } catch (err) {
+      await log(user.id, null, msg, 'failed', 0, err.message);
+      return [{ user_id: user.id, channel: null, status: 'failed', error: err.message }];
     }
-    return results;
+    if (targets.length === 0) {
+      await log(user.id, null, msg, 'no_devices', 0, null);
+      return [{ user_id: user.id, channel: null, status: 'no_devices' }];
+    }
+    return Promise.all(targets.map(async (target) => {
+      let r;
+      try {
+        r = await deliver(user, target, msg, maxAttempts);
+      } catch (err) {
+        r = { channel: target.channel, status: 'failed', attempts: 0, error: err.message };
+      }
+      await log(user.id, r.channel, msg, r.status, r.attempts || 0, r.error);
+      return { user_id: user.id, ...r };
+    }));
+  }
+
+  // users: [{ id, role }] — только активные сотрудники
+  async function sendToActiveUsers(users, msg, maxAttempts = MAX_ATTEMPTS) {
+    return (await Promise.all(users.map((user) => sendToUser(user, msg, maxAttempts)))).flat();
   }
 
   // Заблокированным сотрудникам уведомления не отправляются
-  async function sendToUsers(userIds, msg) {
+  async function activeUsersById(userIds) {
     const ids = [...new Set((userIds || []).filter(Boolean).map(String))];
     if (ids.length === 0) return [];
-    const { rows } = await pool.query('SELECT id, role FROM users WHERE id::text = ANY($1) AND active = true', [ids]);
-    return sendToActiveUsers(rows, msg);
+    return (await pool.query('SELECT id, role FROM users WHERE id::text = ANY($1) AND active = true', [ids])).rows;
+  }
+  async function activeUsersByRole(roles) {
+    return (await pool.query('SELECT id, role FROM users WHERE role = ANY($1) AND active = true', [roles])).rows;
   }
 
-  async function sendToRoles(roles, msg) {
-    const { rows } = await pool.query('SELECT id, role FROM users WHERE role = ANY($1) AND active = true', [roles]);
-    return sendToActiveUsers(rows, msg);
+  // options.attempts: 1 — без повторов (тестовая отправка, где ответ нужен сразу)
+  async function sendToUsers(userIds, msg, options = {}) {
+    return sendToActiveUsers(await activeUsersById(userIds), msg, options.attempts);
   }
 
-  // Отправка списка событий без ожидания: ошибка доставки не мешает сохранению заявки
+  async function sendToRoles(roles, msg, options = {}) {
+    return sendToActiveUsers(await activeUsersByRole(roles), msg, options.attempts);
+  }
+
+  // Отправка списка событий одного сохранения без ожидания: ошибка доставки не мешает сохранению заявки.
+  // Сотрудник получает одно уведомление за вызов: личное событие важнее рассылки по роли.
+  // Возвращает обещание — для проверок; сервер его не ждёт.
   function dispatch(events) {
-    (async () => {
-      for (const e of events) {
+    const run = (async () => {
+      const notified = new Set();
+      const sends = [];
+      const ordered = [...events.filter((e) => !e.roles), ...events.filter((e) => e.roles)];
+      for (const e of ordered) {
         try {
-          if (e.roles) await sendToRoles(e.roles, e);
-          else await sendToUsers([e.userId], e);
+          const found = e.roles ? await activeUsersByRole(e.roles) : await activeUsersById([e.userId]);
+          const users = found.filter((u) => !notified.has(String(u.id)));
+          users.forEach((u) => notified.add(String(u.id)));
+          // доставка не ждёт предыдущих событий: повторы у одного получателя не задерживают остальных
+          sends.push(sendToActiveUsers(users, e).catch((err) => console.error('Push dispatch error:', e.event, err.message)));
         } catch (err) {
           console.error('Push dispatch error:', e.event, err.message);
         }
       }
+      await Promise.all(sends);
     })();
+    run.catch((err) => console.error('Push dispatch error:', err.message));
+    return run;
   }
 
   async function ensureTables() {
@@ -342,4 +395,4 @@ function createPush({ pool, webpush, env = process.env, fetchImpl = (...a) => fe
   return { sendToUsers, sendToRoles, dispatch, ensureTables, registerDevice, unregisterDevice, channels };
 }
 
-module.exports = { createPush, classify, validateDevice, buildWebPayload, buildApnsPayload, buildFcmMessage, DEFAULT_APP_ID };
+module.exports = { createPush, classify, retryDelayMs, parseRetryAfter, validateDevice, buildWebPayload, buildApnsPayload, buildFcmMessage, DEFAULT_APP_ID };

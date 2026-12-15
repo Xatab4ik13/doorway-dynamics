@@ -18,6 +18,24 @@ test('новый монтаж — всем назначенным монтажн
   assert.deepEqual(users(run({}, { installer_id: 'a', installer_3_id: 'c' })), ['a:installation_assigned', 'c:installation_assigned']);
 });
 
+test('замерщик и дата назначены одним сохранением — дата входит в уведомление', () => {
+  const events = run({ type: 'measurement' }, { type: 'measurement', measurer_id: 'm1', agreed_date: '2026-12-17' });
+  assert.deepEqual(users(events), ['m1:measurement_assigned']);
+  assert.equal(events.find((e) => e.userId === 'm1').body, 'Иванов — Ходынский б-р, 4, дата: 17.12.2026');
+});
+
+test('замерщик назначен без даты — в уведомлении только клиент и адрес', () => {
+  const [e] = run({ type: 'measurement' }, { type: 'measurement', measurer_id: 'm1' });
+  assert.equal(e.body, 'Иванов — Ходынский б-р, 4');
+});
+
+test('дата и завершение работы одним сохранением — менеджерам одно уведомление', () => {
+  const events = run({ installer_id: 'a' }, { installer_id: 'a', agreed_date: '2026-12-17', status: 'closed' }, 'installer').filter((e) => e.roles);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].event, 'work_done');
+  assert.ok(events[0].body.endsWith('дата согласована: 17.12.2026'));
+});
+
 test('новая рекламация — назначенным монтажникам', () => {
   assert.deepEqual(users(run({ type: 'reclamation' }, { type: 'reclamation', installer_id: 'a' })), ['a:reclamation_assigned']);
 });

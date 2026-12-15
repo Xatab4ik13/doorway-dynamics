@@ -542,7 +542,7 @@ app.post('/api/admin/push-test', auth, async (req, res) => {
       title: typeof title === 'string' && title ? title.slice(0, 100) : 'Проверка уведомлений',
       body: typeof body === 'string' && body ? body.slice(0, 300) : 'Тестовое уведомление PrimeDoor CRM',
       url: '/',
-    });
+    }, { attempts: 1 }); // без повторов: администратор ждёт ответ на экране
     res.json({ sent: results.filter((r) => r.status === 'sent').length, results: results.map(({ user_id: _u, ...r }) => r), channels: push.channels() });
   } catch (err) {
     console.error('Push test error:', err.message);
