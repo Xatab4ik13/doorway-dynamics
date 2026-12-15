@@ -23,5 +23,5 @@ Notifications rework (TZ 15.12.2026): PUSH only, SMS and Telegram removed.
 Offline sync support for the iOS app (16.12.2026): Idempotency-Key, X-Expected-Updated-At, executor access checks, attachment merge.
 
 - [x] Backend code, tests, docs/sync-api.md.
-- [ ] User deploys to Yandex: git pull, run backend/migrations/sync_versions.sql as postgres, pm2 restart, rebuild site (comment "(изменён)" label depends on it).
-- [ ] Untested against a real database and the real iOS app; verify after deploy with the curl checks given in chat.
+- [x] Deployed to Yandex 16.12.2026 (61f8c97): migration applied, three touch_updated_at triggers present, site rebuilt.
+- [ ] Not yet exercised by the real iOS app: retry with the same Idempotency-Key and a stale X-Expected-Updated-At still need a live check.
