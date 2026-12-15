@@ -1,0 +1,345 @@
+// Доставка PUSH-уведомлений по трём каналам: Web Push (CRM в браузере), APNs (iPhone), FCM (Android).
+// Приватные ключи читаются только с диска сервера. Канал без ключей пропускается.
+const fs = require('fs');
+const http2 = require('http2');
+const jwt = require('jsonwebtoken');
+
+const PLATFORMS = ['ios', 'android'];
+const ENVIRONMENTS = ['sandbox', 'production'];
+const DEFAULT_APP_ID = 'ru.primedoor.field';
+const MAX_ATTEMPTS = 3;
+const RETRY_WAIT_MS = [1000, 3000];
+const LOG_KEEP_DAYS = 90;
+
+// --- Формат сообщений (общий вид: { title, body, url, data: { event, request_id, request_number, role } }) ---
+
+function messageData(msg, role) {
+  const data = { event: msg.event || 'test', role: role || '' };
+  if (msg.request_id) data.request_id = String(msg.request_id);
+  if (msg.request_number) data.request_number = String(msg.request_number);
+  return data;
+}
+
+function buildWebPayload(msg, role) {
+  return { title: msg.title, body: msg.body, url: msg.url || '/', data: messageData(msg, role) };
+}
+
+function buildApnsPayload(msg, role) {
+  return { aps: { alert: { title: msg.title, body: msg.body }, sound: 'default' }, ...messageData(msg, role) };
+}
+
+function buildFcmMessage(msg, role, token) {
+  return {
+    message: {
+      token,
+      notification: { title: msg.title, body: msg.body },
+      data: messageData(msg, role), // у FCM значения data — только строки
+      android: { priority: 'HIGH' },
+    },
+  };
+}
+
+// --- Разбор ответа службы доставки: ok | retry (временная ошибка) | invalid (токен больше не действует) | failed ---
+
+const APNS_DEAD_TOKEN = ['BadDeviceToken', 'Unregistered', 'DeviceTokenNotForTopic'];
+
+function classify(channel, status, reason = '') {
+  if (status >= 200 && status < 300) return 'ok';
+  if (channel === 'web' && (status === 404 || status === 410)) return 'invalid';
+  if (channel === 'ios' && (status === 410 || APNS_DEAD_TOKEN.includes(reason))) return 'invalid';
+  if (channel === 'android' && (status === 404 || reason === 'UNREGISTERED')) return 'invalid';
+  if (!status || status === 429 || status >= 500) return 'retry';
+  if (channel === 'ios' && reason === 'ExpiredProviderToken') return 'retry';
+  if (channel === 'android' && status === 401) return 'retry';
+  return 'failed';
+}
+
+// --- Проверка данных устройства от мобильного приложения ---
+
+function validateDevice(body) {
+  const b = body || {};
+  const str = (v, max) => typeof v === 'string' && v.trim().length > 0 && v.length <= max;
+  if (!PLATFORMS.includes(b.platform)) return { error: 'platform: ios или android' };
+  if (!str(b.push_token, 4096)) return { error: 'Не передан push_token' };
+  if (!str(b.device_id, 200)) return { error: 'Не передан device_id' };
+  const environment = b.environment === undefined ? 'production' : b.environment;
+  if (!ENVIRONMENTS.includes(environment)) return { error: 'environment: sandbox или production' };
+  const app_id = b.app_id === undefined ? DEFAULT_APP_ID : b.app_id;
+  if (!str(app_id, 200)) return { error: 'Неверный app_id' };
+  return { device: { platform: b.platform, push_token: b.push_token.trim(), device_id: b.device_id.trim(), environment, app_id: app_id.trim() } };
+}
+
+// --- Запрос к APNs (HTTP/2) ---
+
+function apnsRequest({ host, deviceToken, providerToken, topic, payload }) {
+  return new Promise((resolve) => {
+    let done = false;
+    let client;
+    const finish = (r) => { if (done) return; done = true; try { client && client.close(); } catch (_) {} resolve(r); };
+    try {
+      client = http2.connect(`https://${host}`);
+    } catch (err) {
+      return finish({ status: 0, reason: err.message });
+    }
+    client.on('error', (err) => finish({ status: 0, reason: err.message }));
+    const req = client.request({
+      ':method': 'POST',
+      ':path': `/3/device/${encodeURIComponent(deviceToken)}`,
+      authorization: `bearer ${providerToken}`,
+      'apns-topic': topic,
+      'apns-push-type': 'alert',
+      'apns-priority': '10',
+    });
+    let status = 0;
+    let text = '';
+    req.setEncoding('utf8');
+    req.on('response', (headers) => { status = Number(headers[':status']) || 0; });
+    req.on('data', (chunk) => { text += chunk; });
+    req.on('end', () => {
+      let reason = '';
+      try { reason = JSON.parse(text).reason || ''; } catch (_) {}
+      finish({ status, reason });
+    });
+    req.on('error', (err) => finish({ status: 0, reason: err.message }));
+    req.setTimeout(10000, () => { try { req.close(); } catch (_) {} finish({ status: 0, reason: 'timeout' }); });
+    req.end(JSON.stringify(payload));
+  });
+}
+
+function createPush({ pool, webpush, env = process.env, fetchImpl = (...a) => fetch(...a), apns = apnsRequest, wait = (ms) => new Promise((r) => setTimeout(r, ms)), readFile = (p) => fs.readFileSync(p, 'utf8') }) {
+  const webReady = Boolean(env.VAPID_PUBLIC_KEY && env.VAPID_PRIVATE_KEY);
+
+  // Ключи Apple: файл .p8 + Key ID + Team ID
+  let apnsKey = null;
+  let apnsToken = null; // { value, at }
+  function apnsConfigured() {
+    if (apnsKey) return true;
+    if (!env.APNS_KEY_FILE || !env.APNS_KEY_ID || !env.APNS_TEAM_ID) return false;
+    try { apnsKey = readFile(env.APNS_KEY_FILE); return true; } catch (err) { console.error('APNs key read error:', err.message); return false; }
+  }
+  function apnsProviderToken(fresh) {
+    if (!fresh && apnsToken && Date.now() - apnsToken.at < 40 * 60 * 1000) return apnsToken.value;
+    const value = jwt.sign({}, apnsKey, { algorithm: 'ES256', keyid: env.APNS_KEY_ID, issuer: env.APNS_TEAM_ID });
+    apnsToken = { value, at: Date.now() };
+    return value;
+  }
+
+  // Ключ Firebase: файл сервисного аккаунта (JSON)
+  let fcmAccount = null;
+  let fcmToken = null; // { value, until }
+  function fcmConfigured() {
+    if (fcmAccount) return true;
+    if (!env.FCM_SERVICE_ACCOUNT_FILE) return false;
+    try {
+      const a = JSON.parse(readFile(env.FCM_SERVICE_ACCOUNT_FILE));
+      if (!a.project_id || !a.client_email || !a.private_key) throw new Error('в файле нет project_id, client_email или private_key');
+      fcmAccount = a;
+      return true;
+    } catch (err) { console.error('FCM service account read error:', err.message); return false; }
+  }
+  async function fcmAccessToken(fresh) {
+    if (!fresh && fcmToken && Date.now() < fcmToken.until) return fcmToken.value;
+    const tokenUri = fcmAccount.token_uri || 'https://oauth2.googleapis.com/token';
+    const assertion = jwt.sign({ scope: 'https://www.googleapis.com/auth/firebase.messaging' }, fcmAccount.private_key,
+      { algorithm: 'RS256', issuer: fcmAccount.client_email, audience: tokenUri, expiresIn: 3600 });
+    const res = await fetchImpl(tokenUri, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer', assertion }).toString(),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok || !body.access_token) throw new Error(`FCM auth ${res.status}: ${body.error_description || body.error || 'нет access_token'}`);
+    fcmToken = { value: body.access_token, until: Date.now() + (Number(body.expires_in) || 3600) * 1000 - 5 * 60 * 1000 };
+    return fcmToken.value;
+  }
+
+  // Одна попытка отправки → { status, reason }
+  async function attempt(target, msg, role, retrying) {
+    if (target.channel === 'web') {
+      try {
+        await webpush.sendNotification(
+          { endpoint: target.endpoint, keys: { p256dh: target.keys_p256dh, auth: target.keys_auth } },
+          JSON.stringify(buildWebPayload(msg, role))
+        );
+        return { status: 201 };
+      } catch (err) {
+        return { status: err.statusCode || 0, reason: err.body || err.message };
+      }
+    }
+    if (target.channel === 'ios') {
+      return apns({
+        host: target.environment === 'sandbox' ? 'api.sandbox.push.apple.com' : 'api.push.apple.com',
+        deviceToken: target.push_token,
+        providerToken: apnsProviderToken(retrying),
+        topic: target.app_id || env.APNS_BUNDLE_ID || DEFAULT_APP_ID,
+        payload: buildApnsPayload(msg, role),
+      });
+    }
+    try {
+      const token = await fcmAccessToken(retrying);
+      const res = await fetchImpl(`https://fcm.googleapis.com/v1/projects/${fcmAccount.project_id}/messages:send`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(buildFcmMessage(msg, role, target.push_token)),
+      });
+      if (res.ok) return { status: res.status };
+      const body = await res.json().catch(() => ({}));
+      const details = (body.error && body.error.details) || [];
+      const code = (details.find((d) => d.errorCode) || {}).errorCode || (body.error && body.error.status) || '';
+      return { status: res.status, reason: code };
+    } catch (err) {
+      return { status: 0, reason: err.message };
+    }
+  }
+
+  async function log(userId, channel, msg, status, attempts, error) {
+    try {
+      await pool.query(
+        'INSERT INTO push_log (user_id, channel, event, request_id, title, status, attempts, error) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)',
+        [userId, channel, msg.event || null, msg.request_id ? String(msg.request_id) : null, msg.title || null, status, attempts, error ? String(error).slice(0, 500) : null]
+      );
+    } catch (err) {
+      console.error('Push log error:', err.message);
+    }
+  }
+
+  // Отправка на одно устройство с повторами при временных ошибках
+  async function deliver(user, target, msg) {
+    if (target.channel === 'web' && !webReady) return { channel: 'web', status: 'not_configured' };
+    if (target.channel === 'ios' && !apnsConfigured()) return { channel: 'ios', status: 'not_configured' };
+    if (target.channel === 'android' && !fcmConfigured()) return { channel: 'android', status: 'not_configured' };
+    let attempts = 0;
+    let last = {};
+    let verdict = 'failed';
+    while (attempts < MAX_ATTEMPTS) {
+      attempts += 1;
+      last = await attempt(target, msg, user.role, attempts > 1);
+      verdict = classify(target.channel, last.status, last.reason);
+      if (verdict !== 'retry' || attempts >= MAX_ATTEMPTS) break;
+      await wait(RETRY_WAIT_MS[attempts - 1] || 3000);
+    }
+    if (verdict === 'invalid') {
+      try {
+        if (target.channel === 'web') await pool.query('DELETE FROM push_subscriptions WHERE endpoint = $1', [target.endpoint]);
+        else await pool.query('UPDATE push_devices SET active = false, updated_at = NOW() WHERE id = $1', [target.id]);
+      } catch (err) {
+        console.error('Push token cleanup error:', err.message);
+      }
+    }
+    const status = verdict === 'ok' ? 'sent' : verdict === 'retry' ? 'failed' : verdict;
+    const error = status === 'sent' ? null : `${last.status || 'нет ответа'} ${last.reason || ''}`.trim();
+    return { channel: target.channel, status, attempts, error };
+  }
+
+  // users: [{ id, role }] — только активные сотрудники
+  async function sendToActiveUsers(users, msg) {
+    const results = [];
+    for (const user of users) {
+      const [subs, devices] = await Promise.all([
+        pool.query('SELECT endpoint, keys_p256dh, keys_auth FROM push_subscriptions WHERE user_id = $1', [user.id]),
+        pool.query('SELECT id, platform, push_token, environment, app_id FROM push_devices WHERE user_id = $1 AND active = true', [user.id]),
+      ]);
+      const targets = [
+        ...subs.rows.map((r) => ({ channel: 'web', ...r })),
+        ...devices.rows.map((r) => ({ channel: r.platform, ...r })),
+      ];
+      if (targets.length === 0) {
+        await log(user.id, null, msg, 'no_devices', 0, null);
+        results.push({ user_id: user.id, channel: null, status: 'no_devices' });
+        continue;
+      }
+      for (const target of targets) {
+        const r = await deliver(user, target, msg);
+        await log(user.id, r.channel, msg, r.status, r.attempts || 0, r.error);
+        results.push({ user_id: user.id, ...r });
+      }
+    }
+    return results;
+  }
+
+  // Заблокированным сотрудникам уведомления не отправляются
+  async function sendToUsers(userIds, msg) {
+    const ids = [...new Set((userIds || []).filter(Boolean).map(String))];
+    if (ids.length === 0) return [];
+    const { rows } = await pool.query('SELECT id, role FROM users WHERE id::text = ANY($1) AND active = true', [ids]);
+    return sendToActiveUsers(rows, msg);
+  }
+
+  async function sendToRoles(roles, msg) {
+    const { rows } = await pool.query('SELECT id, role FROM users WHERE role = ANY($1) AND active = true', [roles]);
+    return sendToActiveUsers(rows, msg);
+  }
+
+  // Отправка списка событий без ожидания: ошибка доставки не мешает сохранению заявки
+  function dispatch(events) {
+    (async () => {
+      for (const e of events) {
+        try {
+          if (e.roles) await sendToRoles(e.roles, e);
+          else await sendToUsers([e.userId], e);
+        } catch (err) {
+          console.error('Push dispatch error:', e.event, err.message);
+        }
+      }
+    })();
+  }
+
+  async function ensureTables() {
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS push_devices (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id UUID REFERENCES users(id) ON DELETE CASCADE NOT NULL,
+        platform TEXT NOT NULL CHECK (platform IN ('ios', 'android')),
+        push_token TEXT NOT NULL,
+        device_id TEXT UNIQUE NOT NULL,
+        environment TEXT NOT NULL DEFAULT 'production' CHECK (environment IN ('sandbox', 'production')),
+        app_id TEXT NOT NULL,
+        active BOOLEAN NOT NULL DEFAULT true,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_push_devices_user ON push_devices (user_id) WHERE active;
+      CREATE TABLE IF NOT EXISTS push_log (
+        id BIGSERIAL PRIMARY KEY,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+        channel TEXT,
+        event TEXT,
+        request_id TEXT,
+        title TEXT,
+        status TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        error TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_push_log_created ON push_log (created_at DESC);
+    `);
+    await pool.query(`DELETE FROM push_log WHERE created_at < NOW() - INTERVAL '${LOG_KEEP_DAYS} days'`);
+  }
+
+  // Регистрация устройства: повторная — обновляет запись, вход под другим сотрудником — перепривязывает
+  async function registerDevice(userId, device) {
+    const { rows } = await pool.query(
+      `INSERT INTO push_devices (user_id, platform, push_token, device_id, environment, app_id)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       ON CONFLICT (device_id) DO UPDATE SET user_id = EXCLUDED.user_id, platform = EXCLUDED.platform, push_token = EXCLUDED.push_token,
+         environment = EXCLUDED.environment, app_id = EXCLUDED.app_id, active = true, updated_at = NOW()
+       RETURNING id`,
+      [userId, device.platform, device.push_token, device.device_id, device.environment, device.app_id]
+    );
+    // тот же токен под другой установкой — старая запись больше не нужна, иначе уведомление придёт дважды
+    await pool.query('UPDATE push_devices SET active = false, updated_at = NOW() WHERE push_token = $1 AND device_id <> $2 AND active = true', [device.push_token, device.device_id]);
+    return rows[0].id;
+  }
+
+  // Отвязка при выходе: только своё устройство
+  async function unregisterDevice(userId, deviceId) {
+    const { rowCount } = await pool.query('UPDATE push_devices SET active = false, updated_at = NOW() WHERE device_id = $1 AND user_id = $2', [deviceId, userId]);
+    return rowCount > 0;
+  }
+
+  const channels = () => ({ web: webReady, ios: apnsConfigured(), android: fcmConfigured() });
+
+  return { sendToUsers, sendToRoles, dispatch, ensureTables, registerDevice, unregisterDevice, channels };
+}
+
+module.exports = { createPush, classify, validateDevice, buildWebPayload, buildApnsPayload, buildFcmMessage, DEFAULT_APP_ID };

@@ -71,7 +71,7 @@ test('bridge/update сохраняет notes и не трогает при от�
 test('PUT /api/requests/:id: мост с notes запускается до уведомлений', () => {
   const route = sliceRoute("app.put('/api/requests/:id'");
   const bridgeAt = route.indexOf('await bridgeAutoSyncToDoorium(updated)');
-  const notifyAt = route.indexOf('notifyUserById(');
+  const notifyAt = route.indexOf('push.dispatch(requestUpdateEvents(');
   assert.ok(bridgeAt > 0 && notifyAt > 0 && bridgeAt < notifyAt);
 });
 

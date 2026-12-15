@@ -1,5 +1,4 @@
-// Защита входа: блокировка подбора ПИН-кода и внутренний ключ для служебных вызовов бота.
-const crypto = require('crypto');
+// Защита входа: блокировка подбора пароля.
 
 const MAX_WRONG_PINS = 5;
 const LOCK_MS = 15 * 60 * 1000;
@@ -23,16 +22,4 @@ function createPinGuard(now = () => Date.now()) {
   };
 }
 
-// Ключ, который знают только процессы с тем же .env (сервер и бот)
-function internalKey() {
-  return crypto.createHmac('sha256', String(process.env.JWT_SECRET || '')).update('primedoor-internal').digest('hex');
-}
-
-function isInternalCall(req) {
-  const got = String((req.headers && req.headers['x-internal-key']) || '');
-  const want = internalKey();
-  if (!process.env.JWT_SECRET || got.length !== want.length) return false;
-  return crypto.timingSafeEqual(Buffer.from(got), Buffer.from(want));
-}
-
-module.exports = { createPinGuard, internalKey, isInternalCall, MAX_WRONG_PINS, LOCK_MS };
+module.exports = { createPinGuard, MAX_WRONG_PINS, LOCK_MS };

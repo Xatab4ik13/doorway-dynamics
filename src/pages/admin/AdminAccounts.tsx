@@ -16,7 +16,6 @@ interface UserAccount {
   id: string;
   name: string;
   role: UserRole;
-  telegram_id?: string;
   phone?: string;
   email?: string;
   notes?: string;
@@ -65,7 +64,7 @@ const AdminAccounts = () => {
   const filtered = users.filter((u) => {
     if (u.role === "admin") return false;
     const q = search.toLowerCase();
-    const matchSearch = u.name.toLowerCase().includes(q) || (u.telegram_id || "").toLowerCase().includes(q) || (u.phone || "").replace(/\s/g, "").includes(search.replace(/\s/g, ""));
+    const matchSearch = u.name.toLowerCase().includes(q) || (u.phone || "").replace(/\s/g, "").includes(search.replace(/\s/g, ""));
     const matchRole = filterRole === "all" || u.role === filterRole;
     return matchSearch && matchRole;
   });
@@ -165,7 +164,7 @@ const AdminAccounts = () => {
                 <input
                   type="text"
                   autoComplete="off"
-                  placeholder="Поиск по имени, телефону или Telegram ID..."
+                  placeholder="Поиск по имени или телефону..."
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
                   className="w-full pl-9 pr-4 py-2 rounded-lg border border-border bg-background text-sm focus:outline-none focus:ring-2 focus:ring-ring"

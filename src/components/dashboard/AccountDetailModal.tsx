@@ -1,15 +1,16 @@
 import { useState } from "react";
-import { X, Save, Loader2, Phone, Mail, StickyNote, Send, Lock, Eye, EyeOff, Power, IdCard } from "lucide-react";
+import { X, Save, Loader2, Phone, Mail, StickyNote, Bell, Lock, Eye, EyeOff, Power, IdCard } from "lucide-react";
 import EmployeeProfileModal from "./EmployeeProfileModal";
 import { roleLabels, type UserRole } from "@/data/mockDashboard";
 import { motion, AnimatePresence } from "framer-motion";
 import { PASSWORD_LENGTH, generatePassword } from "@/lib/password";
+import { toast } from "sonner";
+import api from "@/lib/api";
 
 interface UserAccount {
   id: string;
   name: string;
   role: UserRole;
-  telegram_id?: string;
   phone?: string;
   email?: string;
   notes?: string;
@@ -39,12 +40,31 @@ const AccountDetailModal = ({ user, onClose, onSave }: AccountDetailModalProps) 
   const [phone, setPhone] = useState(user.phone || "");
   const [email, setEmail] = useState(user.email || "");
   const [notes, setNotes] = useState(user.notes || "");
-  const [telegramId, setTelegramId] = useState(user.telegram_id || "");
   const [pin, setPin] = useState(user.pin || "");
   const [role, setRole] = useState<UserRole>(user.role);
   const [active, setActive] = useState(user.active);
   const [showPin, setShowPin] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [testing, setTesting] = useState(false);
+
+  const sendTestPush = async () => {
+    setTesting(true);
+    try {
+      const r = await api<{ sent: number; results: { status: string }[] }>("/api/admin/push-test", {
+        method: "POST",
+        auth: true,
+        body: { user_id: user.id },
+      });
+      if (r.sent > 0) toast.success(`Уведомление отправлено (устройств: ${r.sent})`);
+      else if (r.results.length === 0) toast.error("Аккаунт отключён — уведомления ему не отправляются");
+      else if (r.results.every((x) => x.status === "no_devices")) toast.error("У сотрудника нет устройств с включёнными уведомлениями");
+      else toast.error("Уведомление не доставлено, подробности в журнале сервера");
+    } catch (err: any) {
+      toast.error(err.message || "Ошибка отправки уведомления");
+    } finally {
+      setTesting(false);
+    }
+  };
   const [showEmployeeProfile, setShowEmployeeProfile] = useState(false);
   const isFieldEmployee = user.role === "measurer" || user.role === "installer";
   const inputClass = "w-full px-4 py-2.5 rounded-xl border border-border bg-background text-sm focus:outline-none focus:ring-2 focus:ring-primary/30 hover:border-primary/40 transition-all";
@@ -57,7 +77,6 @@ const AccountDetailModal = ({ user, onClose, onSave }: AccountDetailModalProps) 
         phone: phone || undefined,
         email: email || undefined,
         notes: notes || undefined,
-        telegram_id: telegramId || undefined,
         pin: pin || undefined,
         role,
         active,
@@ -165,15 +184,17 @@ const AccountDetailModal = ({ user, onClose, onSave }: AccountDetailModalProps) 
 
             <div>
               <label className="text-xs font-medium text-muted-foreground mb-1.5 flex items-center gap-1.5">
-                <Send size={12} /> Telegram ID <span className="text-[10px] text-muted-foreground">(для уведомлений)</span>
+                <Bell size={12} /> Уведомления
               </label>
-              <input
-                type="text"
-                value={telegramId}
-                onChange={(e) => setTelegramId(e.target.value)}
-                className={inputClass}
-                placeholder="123456789"
-              />
+              <button
+                type="button"
+                onClick={sendTestPush}
+                disabled={testing}
+                className="w-full px-4 py-2.5 rounded-xl border border-border bg-background text-sm font-medium hover:border-primary/40 transition-all disabled:opacity-50 flex items-center justify-center gap-2"
+              >
+                {testing ? <Loader2 size={14} className="animate-spin" /> : <Bell size={14} />}
+                Отправить тестовое уведомление
+              </button>
             </div>
 
             <div>

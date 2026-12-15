@@ -1,6 +1,6 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { createPinGuard, internalKey, isInternalCall } = require('./loginGuard');
+const { createPinGuard } = require('./loginGuard');
 
 test('после 5 неверных ПИН-кодов телефон блокируется на 15 минут', () => {
   let t = 0;
@@ -20,11 +20,4 @@ test('верный ПИН-код сбрасывает счётчик', () => {
   g.success('+79990000000');
   g.fail('+79990000000');
   assert.equal(g.isLocked('+79990000000'), false);
-});
-
-test('служебный вызов принимается только с внутренним ключом', () => {
-  process.env.JWT_SECRET = 'test-secret';
-  assert.equal(isInternalCall({ headers: {} }), false);
-  assert.equal(isInternalCall({ headers: { 'x-internal-key': 'x'.repeat(64) } }), false);
-  assert.equal(isInternalCall({ headers: { 'x-internal-key': internalKey() } }), true);
 });

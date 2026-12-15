@@ -1,6 +1,8 @@
 # Project rules
 
 - Public (no sign-in) POST handlers in backend/server.js call `rejectSpam` from backend/spamGuard.js first, and their forms render `HoneypotField` and send its value. Why: the browser captcha is not verified by the server, bots post to the API directly.
-- Sign-in rules live in backend/loginGuard.js: PIN login is locked per phone after repeated wrong PINs, and endpoints meant only for the bot require `isInternalCall`. Why: a 4-digit PIN is brute-forceable and the Telegram confirm endpoint issued tokens to any caller.
+- Sign-in rules live in backend/loginGuard.js: password login is locked per phone after repeated wrong attempts. Why: short numeric passwords are brute-forceable.
 - Employee password rules (length, weak-password check, generation) live in backend/passwords.js, mirrored in src/lib/password.ts; session and device tokens are issued only through `signSession`/`signDevice`, which embed `passwordStamp`. Why: a password change must end every existing login, and the two sides must agree on what a valid password is.
 - Routes that create or edit a request through the site or CRM accept a city only if `isAllowedCity` (backend/spamGuard.js) passes; the Doorium bridge is exempt. Why: requests with any other city are counted on the dashboard but appear in no city-filtered list.
+- Notifications are PUSH only: who gets what after a request save is decided by the pure `requestUpdateEvents` in backend/requestEvents.js, and every send goes through `push.dispatch`/`push.sendToUsers`/`push.sendToRoles` from backend/push.js (Web Push, APNs, FCM, log, retries); no SMS, Telegram or bot code. Why: one place for recipients, dedupe and the blocked-user rule, and a send must never delay or fail a save.
+- The mobile push contract (endpoints, payload, events, env vars) is documented in docs/push-api.md; update it with any change to backend/push.js routes or events. Why: the iOS/Android apps are built against that file.

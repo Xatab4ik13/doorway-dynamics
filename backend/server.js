@@ -11,7 +11,7 @@ const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcrypt');
 const { rejectSpam, isAllowedCity } = require('./spamGuard');
-const { createPinGuard, isInternalCall } = require('./loginGuard');
+const { createPinGuard } = require('./loginGuard');
 const { PASSWORD_RULE, isValidPassword, generatePassword, samePassword, passwordStamp } = require('./passwords');
 const pinGuard = createPinGuard();
 // Вход привязан к текущему паролю: после смены пароля старые входы и «запомненные устройства» перестают работать
@@ -30,16 +30,9 @@ function normalizePhone(phone) {
   return '+7' + d.slice(1, 11);
 }
 
-// === Уведомления (Telegram + SMS Gateway) ===
-const SITE_URL = 'https://primedoor.ru';
-const {
-  notifyManagersAndAdmins,
-  notifyPartner,
-  notifyUserById,
-  sendSms,
-  NOTIFY_DRIVER,
-} = require('./notify');
-console.log('📣 Notify driver:', NOTIFY_DRIVER);
+// === Уведомления: только PUSH (Web Push, APNs, FCM). SMS и Telegram не используются ===
+const { createPush, validateDevice } = require('./push');
+const { requestUpdateEvents } = require('./requestEvents');
 
 const statusLabels = {
   new: 'Новая',
@@ -349,16 +342,13 @@ app.post('/api/auth/register', async (req, res) => {
   }
   registerAttempts.set(ip, attempts + 1);
 
-  const { name, phone: rawPhone, pin, role, telegram_id } = req.body;
+  const { name, phone: rawPhone, pin, role } = req.body;
   const phone = normalizePhone(rawPhone);
-  if (!name || !phone || !pin || !role || !telegram_id) {
+  if (!name || !phone || !pin || !role) {
     return res.status(400).json({ error: 'Заполните все обязательные поля' });
   }
   if (!isValidPassword(pin)) {
     return res.status(400).json({ error: PASSWORD_RULE });
-  }
-  if (!/^\d+$/.test(telegram_id)) {
-    return res.status(400).json({ error: 'Telegram ID должен содержать только цифры' });
   }
   if (!['manager', 'measurer', 'installer', 'partner'].includes(role)) {
     return res.status(400).json({ error: 'Недопустимая роль' });
@@ -369,13 +359,11 @@ app.post('/api/auth/register', async (req, res) => {
       return res.status(409).json({ error: 'Аккаунт с таким номером уже существует' });
     }
     const { rows } = await pool.query(
-      'INSERT INTO users (name, phone, pin, role, telegram_id, active) VALUES ($1, $2, $3, $4, $5, false) RETURNING id, name, role, active',
-      [name, phone, pin, role, telegram_id]
+      'INSERT INTO users (name, phone, pin, role, active) VALUES ($1, $2, $3, $4, false) RETURNING id, name, role, active',
+      [name, phone, pin, role]
     );
-    // Notify admins about new registration
-    await notifyManagersAndAdmins(pool,
-      `👤 <b>Новая регистрация</b>\n\nИмя: ${name}\nТелефон: ${phone}\nРоль: ${roleLabels[role] || role}\n\nАккаунт ожидает активации.\n\n👉 <a href="${SITE_URL}/admin/accounts">Открыть аккаунты</a>`
-    );
+    // Уведомление администраторам и менеджерам о новой регистрации
+    push.dispatch([{ roles: ['admin', 'manager'], event: 'user_registered', title: 'Новая регистрация', body: `${name}, ${roleLabels[role] || role} — ожидает активации`, url: '/admin/accounts' }]);
     res.json({ success: true, message: 'Регистрация отправлена на одобрение администратору', user: rows[0] });
   } catch (err) {
     console.error('Register error:', err);
@@ -428,59 +416,13 @@ app.post('/api/auth/pin', async (req, res) => {
   }
 });
 
-// Telegram auth sessions (kept for bot notifications)
-const telegramSessions = new Map();
-
-app.post('/api/auth/telegram/session', (req, res) => {
-  const code = crypto.randomUUID().slice(0, 8);
-  telegramSessions.set(code, { status: 'pending', createdAt: Date.now() });
-  setTimeout(() => telegramSessions.delete(code), 5 * 60 * 1000);
-  res.json({ code });
-});
-
-app.post('/api/auth/telegram/confirm', async (req, res) => {
-  // Вызывается только ботом; без внутреннего ключа любой мог бы войти под чужим Telegram ID
-  if (!isInternalCall(req)) return res.status(403).json({ error: 'Доступ запрещён' });
-  const { code, telegramId } = req.body;
-  const session = telegramSessions.get(code);
-  if (!session) return res.status(404).json({ error: 'Сессия не найдена' });
-  try {
-    const { rows } = await pool.query(
-      'SELECT * FROM users WHERE telegram_id = $1 AND active = true',
-      [telegramId]
-    );
-    if (rows.length === 0) return res.status(403).json({ error: 'Пользователь не найден' });
-    const user = rows[0];
-    const token = signSession(user);
-    telegramSessions.set(code, {
-      status: 'confirmed',
-      token,
-      user: { id: user.id, name: user.name, role: user.role },
-    });
-    res.json({ success: true });
-  } catch (err) {
-    console.error('Confirm error:', err);
-    res.status(500).json({ error: 'Ошибка' });
-  }
-});
-
-app.get('/api/auth/telegram/check/:code', (req, res) => {
-  const session = telegramSessions.get(req.params.code);
-  if (!session) return res.json({ status: 'expired' });
-  if (session.status === 'confirmed') {
-    telegramSessions.delete(req.params.code);
-    return res.json({ status: 'confirmed', token: session.token, user: session.user });
-  }
-  res.json({ status: 'pending' });
-});
-
 // === Users ===
 
 app.get('/api/users', auth, async (req, res) => {
   if (!['admin', 'manager'].includes(req.user.role)) return res.status(403).json({ error: 'Доступ запрещён' });
   try {
     const { rows } = await pool.query(
-      'SELECT id, name, role, telegram_id, phone, email, notes, pin, active, created_at FROM users ORDER BY created_at DESC'
+      'SELECT id, name, role, phone, email, notes, pin, active, created_at FROM users ORDER BY created_at DESC'
     );
     // Пароли сотрудников видит только администратор
     res.json(req.user.role === 'admin' ? rows : rows.map(({ pin, ...u }) => u));
@@ -492,12 +434,12 @@ app.get('/api/users', auth, async (req, res) => {
 
 app.post('/api/users', auth, async (req, res) => {
   if (req.user.role !== 'admin') return res.status(403).json({ error: 'Доступ запрещён' });
-  const { name, role, telegramId, phone, email, notes, pin } = req.body;
+  const { name, role, phone, email, notes, pin } = req.body;
   if (pin && !isValidPassword(pin)) return res.status(400).json({ error: PASSWORD_RULE });
   try {
     const { rows } = await pool.query(
-      'INSERT INTO users (name, role, telegram_id, phone, email, notes, pin, active) VALUES ($1, $2, $3, $4, $5, $6, $7, true) RETURNING *',
-      [name, role, telegramId, normalizePhone(phone) || null, email || null, notes || null, pin || null]
+      'INSERT INTO users (name, role, phone, email, notes, pin, active) VALUES ($1, $2, $3, $4, $5, $6, true) RETURNING *',
+      [name, role, normalizePhone(phone) || null, email || null, notes || null, pin || null]
     );
     res.json(rows[0]);
   } catch (err) {
@@ -541,7 +483,7 @@ app.put('/api/users/:id', auth, async (req, res) => {
   if (req.user.role !== 'admin') return res.status(403).json({ error: 'Доступ запрещён' });
   try {
     const { id } = req.params;
-    const { name, phone, email, notes, telegram_id, pin, active, role } = req.body;
+    const { name, phone, email, notes, pin, active, role } = req.body;
     const fields = [];
     const values = [];
     let idx = 1;
@@ -549,7 +491,6 @@ app.put('/api/users/:id', auth, async (req, res) => {
     if (phone !== undefined) { fields.push(`phone = $${idx++}`); values.push(normalizePhone(phone) || null); }
     if (email !== undefined) { fields.push(`email = $${idx++}`); values.push(email || null); }
     if (notes !== undefined) { fields.push(`notes = $${idx++}`); values.push(notes || null); }
-    if (telegram_id !== undefined) { fields.push(`telegram_id = $${idx++}`); values.push(telegram_id || null); }
     if (pin !== undefined) {
       // Старый ПИН-код можно оставить как есть, новый пароль обязан быть из 8 цифр
       const current = await pool.query('SELECT pin FROM users WHERE id = $1', [id]);
@@ -590,17 +531,42 @@ app.delete('/api/users/:id', auth, async (req, res) => {
   }
 });
 
-// Тест отправки SMS через шлюз (только админ)
-app.post('/api/admin/sms-test', auth, async (req, res) => {
+// Тестовое PUSH-уведомление конкретному сотруднику (только админ)
+app.post('/api/admin/push-test', auth, async (req, res) => {
   if (req.user.role !== 'admin') return res.status(403).json({ error: 'Доступ запрещён' });
-  const { phone, text } = req.body || {};
-  if (!phone) return res.status(400).json({ error: 'Укажите phone в формате +7XXXXXXXXXX' });
+  const { user_id, title, body } = req.body || {};
+  if (!user_id) return res.status(400).json({ error: 'Укажите user_id' });
   try {
-    const result = await sendSms(phone, text || 'Тест SMS от PrimeDoor CRM', { diagnose: true });
-    res.json({ success: Boolean(result?.ok), driver: NOTIFY_DRIVER, sms: result });
+    const results = await push.sendToUsers([user_id], {
+      event: 'test',
+      title: typeof title === 'string' && title ? title.slice(0, 100) : 'Проверка уведомлений',
+      body: typeof body === 'string' && body ? body.slice(0, 300) : 'Тестовое уведомление PrimeDoor CRM',
+      url: '/',
+    });
+    res.json({ sent: results.filter((r) => r.status === 'sent').length, results: results.map(({ user_id: _u, ...r }) => r), channels: push.channels() });
   } catch (err) {
-    console.error('SMS test error:', err);
-    res.status(500).json({ error: err.message || 'Ошибка отправки SMS' });
+    console.error('Push test error:', err.message);
+    res.status(500).json({ error: 'Ошибка отправки уведомления' });
+  }
+});
+
+// Журнал отправленных уведомлений и ошибок (только админ)
+app.get('/api/admin/push-log', auth, async (req, res) => {
+  if (req.user.role !== 'admin') return res.status(403).json({ error: 'Доступ запрещён' });
+  try {
+    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 100, 1), 500);
+    const params = [limit];
+    let where = '';
+    if (req.query.user_id) { params.push(String(req.query.user_id)); where = 'WHERE l.user_id::text = $2'; }
+    const { rows } = await pool.query(
+      `SELECT l.id, l.created_at, l.user_id, u.name AS user_name, l.channel, l.event, l.request_id, l.title, l.status, l.attempts, l.error
+       FROM push_log l LEFT JOIN users u ON u.id = l.user_id ${where} ORDER BY l.created_at DESC LIMIT $1`,
+      params
+    );
+    res.json(rows);
+  } catch (err) {
+    console.error('Push log read error:', err.message);
+    res.status(500).json({ error: 'Ошибка загрузки журнала' });
   }
 });
 
@@ -783,14 +749,7 @@ app.post('/api/requests/public', async (req, res) => {
 
     const req_data = rows[0];
     // Уведомление менеджерам и админам о новой заявке
-    const tgMsg = `📋 <b>Новая заявка ${req_data.number}</b>\n\nКлиент: ${req_data.client_name}\nТелефон: ${req_data.client_phone}\nАдрес: ${req_data.client_address}\nТип: ${typeLabels[req_data.type] || req_data.type}\nИсточник: Сайт\n\n👉 <a href="${SITE_URL}/login">Открыть в кабинете</a>`;
-    await notifyManagersAndAdmins(pool, tgMsg);
-    // Push
-    await sendPushToRoles(['admin', 'manager'], {
-      title: `Новая заявка ${req_data.number}`,
-      body: `${req_data.client_name} — ${req_data.client_address}`,
-      url: `/admin/requests?search=${encodeURIComponent(req_data.number)}`,
-    });
+    push.dispatch([{ roles: ['admin', 'manager'], event: 'request_created', title: `Новая заявка ${req_data.number}`, body: `${req_data.client_name} — ${req_data.client_address}`, url: `/admin/requests?search=${encodeURIComponent(req_data.number)}`, request_id: req_data.id, request_number: req_data.number }]);
 
     res.json(req_data);
   } catch (err) {
@@ -855,17 +814,8 @@ app.post('/api/requests', auth, async (req, res) => {
       }
     }
 
-    const sourceName = req.user.role === 'partner' ? `Партнёр (${req.user.name})` : req.user.name;
     // Уведомление менеджерам и админам
-    await notifyManagersAndAdmins(pool,
-      `📋 <b>Новая заявка ${req_data.number}</b>\n\nКлиент: ${req_data.client_name}\nТелефон: ${req_data.client_phone}\nАдрес: ${req_data.client_address}\nТип: ${typeLabels[req_data.type] || req_data.type}\nИсточник: ${sourceName}\n\n👉 <a href="${SITE_URL}/login">Открыть в кабинете</a>`
-    );
-    // Push
-    await sendPushToRoles(['admin', 'manager'], {
-      title: `Новая заявка ${req_data.number}`,
-      body: `${req_data.client_name} — ${req_data.client_address}`,
-      url: `/admin/requests?search=${encodeURIComponent(req_data.number)}`,
-    });
+    push.dispatch([{ roles: ['admin', 'manager'], event: 'request_created', title: `Новая заявка ${req_data.number}`, body: `${req_data.client_name} — ${req_data.client_address}`, url: `/admin/requests?search=${encodeURIComponent(req_data.number)}`, request_id: req_data.id, request_number: req_data.number }]);
 
     res.json(req_data);
   } catch (err) {
@@ -887,8 +837,8 @@ app.get('/api/requests/:id', auth, async (req, res) => {
     );
     if (!result.rows.length) return res.status(404).json({ error: 'Заявка не найдена' });
     const row = result.rows[0];
-    // Партнёр-видимость: партнёр может смотреть только свои
-    if (req.user.role === 'partner' && row.partner_id !== req.user.id) {
+    // Заявку открывает только тот, у кого есть на неё права сейчас (в том числе по ссылке из уведомления)
+    if (!canViewRequest(req.user, row)) {
       return res.status(403).json({ error: 'Нет доступа' });
     }
     res.json(row);
@@ -1080,147 +1030,8 @@ app.put('/api/requests/:id', auth, async (req, res) => {
     // Мост в Doorium — сразу после сохранения, до уведомлений
     await bridgeAutoSyncToDoorium(updated);
 
-    // === УВЕДОМЛЕНИЯ ===
-
-    // 1. Назначение замерщика
-    if (updates.measurer_id && updates.measurer_id !== request.measurer_id) {
-      await notifyUserById(pool, updates.measurer_id,
-        `🔔 <b>Новая заявка на замер</b>\n\nКлиент: ${updated.client_name}\nТелефон: ${updated.client_phone}\nАдрес: ${updated.client_address}\n\nПерейдите в личный кабинет, чтобы согласовать дату замера с клиентом.\n\n👉 <a href="${SITE_URL}/login">Войти в кабинет</a>`
-      );
-      // Push to measurer
-      await sendPushToUser(updates.measurer_id, {
-        title: 'Новая заявка на замер',
-        body: `${updated.client_name} — ${updated.client_address}`,
-        url: `/measurer?highlight=${updated.id}`,
-      });
-      // Если был предыдущий замерщик — уведомить о снятии
-      if (request.measurer_id && request.measurer_id !== updates.measurer_id) {
-        await notifyUserById(pool, request.measurer_id,
-          `ℹ️ <b>Вы сняты с заявки</b>\n\nЗаявка ${updated.number} передана другому исполнителю.`
-        );
-        await sendPushToUser(request.measurer_id, {
-          title: 'Вы сняты с заявки',
-          body: `Заявка ${updated.number} передана другому исполнителю.`,
-          url: `/measurer`,
-        });
-      }
-    }
-
-    // 2. Назначение монтажника
-    if (updates.installer_id && updates.installer_id !== request.installer_id) {
-      const dateStr = updated.agreed_date ? new Date(updated.agreed_date).toLocaleDateString('ru-RU') : 'не назначена';
-      await notifyUserById(pool, updates.installer_id,
-        `🔔 <b>Новый монтаж</b>\n\nКлиент: ${updated.client_name}\nТелефон: ${updated.client_phone}\nАдрес: ${updated.client_address}\nДата: ${dateStr}\n\nПодробнее — в личном кабинете.\n\n👉 <a href="${SITE_URL}/login">Войти в кабинет</a>`
-      );
-      // Push to installer
-      await sendPushToUser(updates.installer_id, {
-        title: 'Новый монтаж',
-        body: `${updated.client_name} — ${updated.client_address}, дата: ${dateStr}`,
-        url: `/installer?highlight=${updated.id}`,
-      });
-      // Если был предыдущий монтажник — уведомить о снятии
-      if (request.installer_id && request.installer_id !== updates.installer_id) {
-        await notifyUserById(pool, request.installer_id,
-          `ℹ️ <b>Вы сняты с заявки</b>\n\nЗаявка ${updated.number} передана другому исполнителю.`
-        );
-        await sendPushToUser(request.installer_id, {
-          title: 'Вы сняты с заявки',
-          body: `Заявка ${updated.number} передана другому исполнителю.`,
-          url: `/installer`,
-        });
-      }
-    }
-
-    // 2б. Назначение монтажников 2–4
-    const newlyNotified = new Set();
-    if (updates.measurer_id && updates.measurer_id !== request.measurer_id) newlyNotified.add(updates.measurer_id);
-    if (updates.installer_id && updates.installer_id !== request.installer_id) newlyNotified.add(updates.installer_id);
-    for (const key of ['installer_2_id', 'installer_3_id', 'installer_4_id']) {
-      const uid = updates[key];
-      if (uid && uid !== request[key] && !newlyNotified.has(uid)
-          && ![request.installer_id, request.installer_2_id, request.installer_3_id, request.installer_4_id].includes(uid)) {
-        newlyNotified.add(uid);
-        const dateStr = updated.agreed_date ? new Date(updated.agreed_date).toLocaleDateString('ru-RU') : 'не назначена';
-        await notifyUserById(pool, uid,
-          `🔔 <b>Новый монтаж</b>\n\nКлиент: ${updated.client_name}\nТелефон: ${updated.client_phone}\nАдрес: ${updated.client_address}\nДата: ${dateStr}\n\nПодробнее — в личном кабинете.\n\n👉 <a href="${SITE_URL}/login">Войти в кабинет</a>`
-        );
-        await sendPushToUser(uid, {
-          title: 'Новый монтаж',
-          body: `${updated.client_name} — ${updated.client_address}, дата: ${dateStr}`,
-          url: `/installer?highlight=${updated.id}`,
-        });
-      }
-    }
-
-    // 2в. Дата назначена/изменена менеджером → уже назначенным исполнителям
-    if (updates.agreed_date && String(updates.agreed_date) !== String(request.agreed_date) && ['admin', 'manager'].includes(role)) {
-      const dateStr = new Date(updates.agreed_date).toLocaleDateString('ru-RU');
-      const execs = [...new Set([updated.measurer_id, updated.installer_id, updated.installer_2_id, updated.installer_3_id, updated.installer_4_id].filter(Boolean))]
-        .filter(uid => !newlyNotified.has(uid));
-      for (const uid of execs) {
-        const isMeasurer = uid === updated.measurer_id && updated.type === 'measurement';
-        await notifyUserById(pool, uid,
-          `📅 <b>Дата по заявке ${updated.number}: ${dateStr}</b>\n\nКлиент: ${updated.client_name}\nАдрес: ${updated.client_address}\n\n👉 <a href="${SITE_URL}/login">Открыть в кабинете</a>`
-        );
-        await sendPushToUser(uid, {
-          title: `Дата по заявке ${updated.number}`,
-          body: `${dateStr} — ${updated.client_name}, ${updated.client_address}`,
-          url: `/${isMeasurer ? 'measurer' : 'installer'}?highlight=${updated.id}`,
-        });
-      }
-    }
-
-    // 3. Дата согласована/перенесена → менеджерам
-    if (updates.agreed_date && updates.agreed_date !== request.agreed_date) {
-      const action = request.agreed_date ? 'перенесена' : 'согласована';
-      const comment = updates.status_comment ? `\nКомментарий: ${updates.status_comment}` : '';
-      await notifyManagersAndAdmins(pool,
-        `📅 <b>Дата ${action}</b>\n\nЗаявка: ${updated.number}\nНовая дата: ${new Date(updates.agreed_date).toLocaleDateString('ru-RU')}${comment}\n\n👉 <a href="${SITE_URL}/login">Открыть в кабинете</a>`
-      );
-      await sendPushToRoles(['admin', 'manager'], {
-        title: `Дата ${action}`,
-        body: `Заявка ${updated.number} — ${new Date(updates.agreed_date).toLocaleDateString('ru-RU')}`,
-        url: `/admin/requests?search=${encodeURIComponent(updated.number)}`,
-      });
-    }
-
-    // 4. Работа завершена (measurement_done или closed) → менеджерам
-    if (updates.status && ['measurement_done', 'closed'].includes(updates.status) && request.status !== updates.status) {
-      await notifyManagersAndAdmins(pool,
-        `✅ <b>Работа завершена</b>\n\nЗаявка: ${updated.number}\nТип: ${typeLabels[updated.type] || updated.type}\nСтатус: ${statusLabels[updates.status]}\n\n👉 <a href="${SITE_URL}/login">Открыть в кабинете</a>`
-      );
-      await sendPushToRoles(['admin', 'manager'], {
-        title: 'Работа завершена',
-        body: `Заявка ${updated.number} — ${statusLabels[updates.status]}`,
-        url: `/admin/requests?search=${encodeURIComponent(updated.number)}`,
-      });
-    }
-
-    // 5. Заявка отменена → уведомить исполнителей
-    if (updates.status === 'cancelled' && request.status !== 'cancelled') {
-      const executorIds = [updated.measurer_id, updated.installer_id].filter(Boolean);
-      for (const execId of executorIds) {
-        await notifyUserById(pool, execId,
-          `❌ <b>Заявка отменена</b>\n\nЗаявка ${updated.number} была отменена.`
-        );
-        await sendPushToUser(execId, {
-          title: 'Заявка отменена',
-          body: `Заявка ${updated.number} была отменена.`,
-        });
-      }
-    }
-
-    // 6. Смена статуса → партнёру
-    if (updates.status && updates.status !== request.status && updated.partner_id) {
-      await notifyPartner(pool, updated.partner_id,
-        `📌 <b>Статус заявки ${updated.number} изменён</b>\n\nНовый статус: ${statusLabels[updates.status] || updates.status}\n\n👉 <a href="${SITE_URL}/login">Подробнее в кабинете</a>`
-      );
-      await sendPushToUser(updated.partner_id, {
-        title: `Статус заявки ${updated.number}`,
-        body: `Новый статус: ${statusLabels[updates.status] || updates.status}`,
-        url: `/partner?search=${encodeURIComponent(updated.number)}`,
-      });
-    }
+    // === УВЕДОМЛЕНИЯ (PUSH) — не задерживают и не срывают сохранение ===
+    push.dispatch(requestUpdateEvents(request, updated, role, { status: statusLabels, type: typeLabels }));
 
     res.json(updated);
   } catch (err) {
@@ -1624,9 +1435,7 @@ app.post('/api/partner-form', async (req, res) => {
       [name, store_name, store_address, phone, email]
     );
 
-    await notifyManagersAndAdmins(pool,
-      `🤝 <b>Заявка на партнёрство</b>\n\nФИО: ${name}\nМагазин: ${store_name}\nАдрес: ${store_address}\nТелефон: ${phone}\nПочта: ${email}`
-    );
+    push.dispatch([{ roles: ['admin', 'manager'], event: 'partner_form', title: 'Заявка на партнёрство', body: `${name}, ${store_name} — ${phone}`, url: '/admin/partners' }]);
 
     res.json({ success: true });
   } catch (err) {
@@ -1695,8 +1504,7 @@ app.post('/api/partner-forms/:id/approve', auth, async (req, res) => {
       ['done', `\nАккаунт создан.`, req.params.id]
     );
 
-    // Notify partner via Telegram if they have telegram_id (they won't at this point, but send SMS/manual notification)
-    // For now, return the PIN so admin can communicate it
+    // Пароль возвращается администратору, чтобы он передал его партнёру лично
     res.json({ 
       success: true, 
       user: rows[0], 
@@ -1732,7 +1540,9 @@ if (process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY) {
   );
 }
 
-// Auto-create push_subscriptions table
+const push = createPush({ pool, webpush });
+
+// Auto-create push tables
 (async () => {
   try {
     await pool.query(`
@@ -1745,11 +1555,39 @@ if (process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY) {
         created_at TIMESTAMP DEFAULT NOW()
       )
     `);
-    console.log('push_subscriptions table ready');
+    await push.ensureTables();
+    console.log('push tables ready, channels:', JSON.stringify(push.channels()));
   } catch (err) {
-    console.error('Failed to create push_subscriptions table:', err.message);
+    console.error('Failed to create push tables:', err.message);
   }
 })();
+
+// Мобильное приложение: регистрация и обновление устройства
+app.post('/api/push/register', auth, async (req, res) => {
+  const { device, error } = validateDevice(req.body);
+  if (error) return res.status(400).json({ error });
+  try {
+    const id = await push.registerDevice(req.user.id, device);
+    res.json({ success: true, id });
+  } catch (err) {
+    console.error('Push register error:', err.message);
+    res.status(500).json({ error: 'Ошибка регистрации устройства' });
+  }
+});
+
+// Мобильное приложение: отвязка устройства при выходе из аккаунта
+app.post('/api/push/unregister', auth, async (req, res) => {
+  const deviceId = req.body && req.body.device_id;
+  if (typeof deviceId !== 'string' || !deviceId.trim()) return res.status(400).json({ error: 'Не передан device_id' });
+  try {
+    const found = await push.unregisterDevice(req.user.id, deviceId.trim());
+    if (!found) return res.status(404).json({ error: 'Устройство не найдено' });
+    res.json({ success: true });
+  } catch (err) {
+    console.error('Push unregister error:', err.message);
+    res.status(500).json({ error: 'Ошибка отвязки устройства' });
+  }
+});
 
 // Subscribe to push
 app.post('/api/push/subscribe', auth, async (req, res) => {
@@ -1782,60 +1620,6 @@ app.post('/api/push/unsubscribe', auth, async (req, res) => {
     res.status(500).json({ error: 'Ошибка удаления подписки' });
   }
 });
-
-// Helper: send push to users by role(s)
-async function sendPushToRoles(roles, payload) {
-  if (!process.env.VAPID_PUBLIC_KEY) return;
-  try {
-    const placeholders = roles.map((_, i) => `$${i + 1}`).join(', ');
-    const { rows } = await pool.query(
-      `SELECT ps.endpoint, ps.keys_p256dh, ps.keys_auth
-       FROM push_subscriptions ps
-       JOIN users u ON u.id = ps.user_id
-       WHERE u.role IN (${placeholders}) AND u.active = true`,
-      roles
-    );
-    for (const row of rows) {
-      try {
-        await webpush.sendNotification(
-          { endpoint: row.endpoint, keys: { p256dh: row.keys_p256dh, auth: row.keys_auth } },
-          JSON.stringify(payload)
-        );
-      } catch (err) {
-        if (err.statusCode === 410 || err.statusCode === 404) {
-          await pool.query('DELETE FROM push_subscriptions WHERE endpoint = $1', [row.endpoint]);
-        }
-      }
-    }
-  } catch (err) {
-    console.error('sendPushToRoles error:', err.message);
-  }
-}
-
-// Helper: send push to specific user
-async function sendPushToUser(userId, payload) {
-  if (!process.env.VAPID_PUBLIC_KEY) return;
-  try {
-    const { rows } = await pool.query(
-      'SELECT endpoint, keys_p256dh, keys_auth FROM push_subscriptions WHERE user_id = $1',
-      [userId]
-    );
-    for (const row of rows) {
-      try {
-        await webpush.sendNotification(
-          { endpoint: row.endpoint, keys: { p256dh: row.keys_p256dh, auth: row.keys_auth } },
-          JSON.stringify(payload)
-        );
-      } catch (err) {
-        if (err.statusCode === 410 || err.statusCode === 404) {
-          await pool.query('DELETE FROM push_subscriptions WHERE endpoint = $1', [row.endpoint]);
-        }
-      }
-    }
-  } catch (err) {
-    console.error('sendPushToUser error:', err.message);
-  }
-}
 
 // === Bridge (Doorium integration) ===
 
@@ -2118,9 +1902,7 @@ app.post('/api/bridge/receive', bridgeAuth, async (req, res) => {
 
     // Notify managers about incoming bridge request
     const sysLabel = source_system ? ` из ${source_system.charAt(0).toUpperCase() + source_system.slice(1)}` : '';
-    await notifyManagersAndAdmins(pool,
-      `🔗 <b>Входящая заявка${sysLabel}</b>\n\n№ ${number}\nКлиент: ${client_name}\nТелефон: ${client_phone}\nАдрес: ${client_address || '—'}\n\n👉 <a href="${SITE_URL}/admin/requests">Открыть заявки</a>`
-    );
+    push.dispatch([{ roles: ['admin', 'manager'], event: 'request_created', title: `Входящая заявка${sysLabel}`, body: `${number} — ${client_name}, ${client_address || '—'}`, url: `/admin/requests?search=${encodeURIComponent(number)}`, request_id: rows[0].id, request_number: number }]);
 
     res.json({ id: rows[0].id, number: rows[0].number, created: true });
   } catch (err) {
