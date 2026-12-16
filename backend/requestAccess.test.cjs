@@ -85,3 +85,8 @@ test('в уведомлениях монтажнику нет данных па�
   assert.equal(text.includes('p1'), false);
   assert.equal(text.includes('+7999'), false);
 });
+
+test('server.js запускается: в файле нет синтаксических ошибок', () => {
+  const { execFileSync } = require('node:child_process');
+  execFileSync(process.execPath, ['--check', `${__dirname}/server.js`]);
+});
