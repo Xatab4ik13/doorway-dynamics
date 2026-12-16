@@ -76,7 +76,7 @@ const PartnerNewRequest = () => {
             return {
               url: result.url,
               type: f.file.type.startsWith("image/") ? "image" : "document",
-              stage: type === "installation" ? "installation" : "measurement",
+              stage: "partner",
               uploaded_at: new Date().toISOString(),
             };
           })

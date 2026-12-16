@@ -137,21 +137,23 @@ function slice(from, endMark) {
 }
 async function saveRequest({ row, user, body, expected }) {
   const sql = [];
-  const db = { query: async (q, p) => { sql.push(q); return /^SELECT/.test(q) ? { rows: [row] } : { rows: [{ ...row, ...body, updated_at: new Date('2026-12-16T00:00:00Z') }] }; } };
+  let params = null;
+  const db = { query: async (q, p) => { sql.push(q); if (/^UPDATE requests/.test(q)) params = p; return /^SELECT/.test(q) ? { rows: [row] } : { rows: [{ ...row, ...body, updated_at: new Date('2026-12-16T00:00:00Z') }] }; } };
   let handler;
   const context = vm.createContext({
     app: { put: (_p, ...h) => { handler = h[h.length - 1]; } }, auth: null, idem: null,
     withTx: async (fn) => fn(db),
-    ...guard, isAllowedCity: () => true, normalizePhone: (v) => v,
+    ...guard, ...require('./requestAccess'), isAllowedCity: () => true, normalizePhone: (v) => v,
     statusLabels: {}, typeLabels: {}, console: { error() {}, log() {} }, Object, JSON, Date,
     bridgeAutoSyncToDoorium: async () => {}, push: { dispatch() {} }, requestUpdateEvents: () => [],
   });
+  vm.runInContext(slice('const sendFail = ', '\n};\n'), context);
   vm.runInContext(slice('const statusFlows = {', '\n}\n\n'), context);
   vm.runInContext(slice('function canViewRequest(', '\n}\n'), context);
   vm.runInContext(slice("app.put('/api/requests/:id'", '\n});\n'), context);
   const res = fakeRes();
   await handler({ params: { id: 'r1' }, body, user, headers: expected ? { 'x-expected-updated-at': expected } : {} }, res);
-  return { res, saved: sql.some((q) => /^UPDATE requests/.test(q)), locked: /FOR UPDATE/.test(sql[0]) };
+  return { res, params, saved: sql.some((q) => /^UPDATE requests/.test(q)), locked: /FOR UPDATE/.test(sql[0]) };
 }
 const base = { id: 'r1', type: 'installation', status: 'date_agreed', installer_id: 'i1', updated_at: new Date('2026-12-15T10:00:00.000Z') };
 const installer = { id: 'i1', role: 'installer' };
@@ -196,4 +198,22 @@ test('вложения: устаревший список исполнителя
   const onServer = [{ url: 'a' }, { url: 'partner-file' }];
   assert.deepEqual(mergePhotos(onServer, [{ url: 'a' }, { url: 'mine' }, { url: 'mine' }]).map((p) => p.url), ['a', 'partner-file', 'mine']);
   assert.deepEqual(mergePhotos(null, [{ url: 'mine' }]).map((p) => p.url), ['mine']);
+});
+
+test('заявка: замерщик добавляет отчёт — скрытые от него файлы монтажа остаются, дублей нет', async () => {
+  const stored = [{ url: 'plan', stage: 'partner' }, { url: 'm1', stage: 'measurement' }, { url: 'i1', stage: 'installation' }];
+  const row = { id: 'r1', type: 'measurement', status: 'date_agreed', measurer_id: 'me', partner_id: 'p1', photos: stored, updated_at: new Date('2026-12-15T10:00:00.000Z') };
+  // телефон прислал то, что видел (без файла монтажа), плюс новый отчёт
+  const out = await saveRequest({ row, user: { id: 'me', role: 'measurer' }, body: { photos: [{ url: 'plan' }, { url: 'm1' }, { url: 'report', stage: 'installation' }, { url: 'report' }] } });
+  assert.equal(out.res.statusCode, 200);
+  const saved = JSON.parse(out.params[0]);
+  assert.deepEqual(saved.map((p) => p.url), ['plan', 'm1', 'i1', 'report']);
+  assert.deepEqual(saved[3], { url: 'report', stage: 'measurement', source: 'measurer', uploaded_by: 'me' });
+});
+
+test('заявка: отказ монтажнику не раскрывает партнёра в актуальных данных', async () => {
+  const out = await saveRequest({ row: { ...base, partner_id: 'p1', partner_name: 'Салон' }, user: installer, body: { status_comment: 'x' }, expected: '2026-12-15T09:00:00.000Z' });
+  assert.equal(out.res.statusCode, 409);
+  assert.equal('partner_id' in out.res.body.current, false);
+  assert.equal('partner_name' in out.res.body.current, false);
 });

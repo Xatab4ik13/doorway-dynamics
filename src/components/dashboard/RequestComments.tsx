@@ -105,6 +105,10 @@ const RequestComments = ({ requestId, currentUserId, currentUserRole, defaultSta
     }
   };
 
+  // Замерщик пишет только в «Замер», монтажник — только в «Монтаж» (то же правило на сервере)
+  const canWrite = (stage: "measurement" | "installation") =>
+    currentUserRole === "measurer" ? stage === "measurement" : currentUserRole === "installer" ? stage === "installation" : true;
+
   const renderColumn = (stage: "measurement" | "installation", label: string) => {
     const list = comments.filter((c) =>
       c.stage === stage || (stage === defaultStage && c.stage === "general")
@@ -168,7 +172,7 @@ const RequestComments = ({ requestId, currentUserId, currentUserRole, defaultSta
             </div>
           ))}
         </div>
-        <div className="p-3 border-t border-border space-y-2">
+        {canWrite(stage) && <div className="p-3 border-t border-border space-y-2">
           <textarea
             value={drafts[stage] || ""}
             onChange={(e) => setDrafts((prev) => ({ ...prev, [stage]: e.target.value }))}
@@ -184,7 +188,7 @@ const RequestComments = ({ requestId, currentUserId, currentUserRole, defaultSta
             {sending === stage ? <Loader2 size={12} className="animate-spin" /> : <Send size={12} />}
             Добавить
           </button>
-        </div>
+        </div>}
       </div>
     );
   };

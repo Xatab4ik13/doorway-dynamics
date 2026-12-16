@@ -34,6 +34,12 @@ function normalizePhone(phone) {
 const { createPush, validateDevice } = require('./push');
 const { requestUpdateEvents } = require('./requestEvents');
 // Офлайн-синхронизация: повтор по Idempotency-Key, версия по X-Expected-Updated-At
+const { requestForRole, stampPhotos, commentVisible, commentForRole, commentStage } = require('./requestAccess');
+// Отказ: если в теле есть актуальная заявка, отдаём её в виде, разрешённом роли
+const sendFail = (req, res, f) => {
+  const body = f[1] && f[1].current && ('measurer_id' in f[1].current || 'installer_id' in f[1].current) ? { ...f[1], current: requestForRole(req.user, f[1].current) } : f[1];
+  return res.status(f[0]).json(body);
+};
 const { createIdempotency, uploadObjectName, readExpectedVersion, isStale, fail, BAD_VERSION, versionConflict, executorProblem, mergePhotos } = require('./syncGuard');
 
 const statusLabels = {
@@ -726,7 +732,7 @@ app.get('/api/requests', auth, async (req, res) => {
     ]);
 
     let requestsData = dataRes.rows;
-    const partnerIds = [...new Set(requestsData.map((row) => row.partner_id).filter(Boolean))];
+    const partnerIds = req.user.role === 'installer' ? [] : [...new Set(requestsData.map((row) => row.partner_id).filter(Boolean))];
     if (partnerIds.length > 0) {
       const partnerRes = await pool.query(
         'SELECT id, name, phone FROM users WHERE id = ANY($1::uuid[])',
@@ -743,7 +749,7 @@ app.get('/api/requests', auth, async (req, res) => {
     }
 
     res.json({
-      data: requestsData,
+      data: requestsData.map((row) => requestForRole(req.user, row)),
       total: countRes.rows[0].total,
       page: parseInt(page),
       limit: parseInt(limit),
@@ -805,7 +811,7 @@ app.post('/api/requests', auth, idem, async (req, res) => {
     const { rows } = await pool.query(
       `INSERT INTO requests (number, partner_id, client_name, client_phone, client_address, city, type, work_description, source, notes, extra_name, extra_phone, photos, interior_doors, entrance_doors, partitions, entrance_panels, baseboard_meters, portals, penals, parent_request_id, status)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb, $14, $15, $16, $17, $18, $19, $20, $21, 'new') RETURNING *`,
-      [number, partnerId, client_name, client_phone, client_address, city || null, type || 'measurement', work_description || null, source || 'site', comment || null, extra_name || null, extra_phone || null, photos ? JSON.stringify(photos) : '[]', interior_doors || null, entrance_doors || null, partitions || null, entrance_panels || null, baseboard_meters || null, portals || null, penals || null, parent_request_id || null]
+      [number, partnerId, client_name, client_phone, client_address, city || null, type || 'measurement', work_description || null, source || 'site', comment || null, extra_name || null, extra_phone || null, JSON.stringify(stampPhotos(req.user, [], photos)), interior_doors || null, entrance_doors || null, partitions || null, entrance_panels || null, baseboard_meters || null, portals || null, penals || null, parent_request_id || null]
     );
 
     const req_data = rows[0];
@@ -847,7 +853,7 @@ app.post('/api/requests', auth, idem, async (req, res) => {
     // Уведомление менеджерам и админам
     push.dispatch([{ roles: ['admin', 'manager'], event: 'request_created', title: `Новая заявка ${req_data.number}`, body: `${req_data.client_name} — ${req_data.client_address}`, url: `/admin/requests?search=${encodeURIComponent(req_data.number)}`, request_id: req_data.id, request_number: req_data.number }]);
 
-    res.json(req_data);
+    res.json(requestForRole(req.user, req_data));
   } catch (err) {
     console.error('Create request error:', err);
     res.status(500).json({ error: 'Ошибка создания заявки' });
@@ -871,7 +877,7 @@ app.get('/api/requests/:id', auth, async (req, res) => {
     if (!canViewRequest(req.user, row)) {
       return res.status(403).json({ error: 'Нет доступа' });
     }
-    res.json(row);
+    res.json(requestForRole(req.user, row));
   } catch (err) {
     console.error('Get request by id error:', err);
     res.status(500).json({ error: 'Ошибка загрузки заявки' });
@@ -974,8 +980,10 @@ app.put('/api/requests/:id', auth, idem, async (req, res) => {
 
     // Исполнитель и партнёр файлы только добавляют (удаляет администратор): вложения,
     // которых нет в присланном списке, остаются — список с телефона мог устареть
-    if (Array.isArray(updates.photos) && !['admin', 'manager'].includes(role)) {
-      updates.photos = mergePhotos(request.photos, updates.photos);
+    // Скрытые от роли файлы (например, файлы монтажа для замерщика) тоже остаются на месте.
+    if (Array.isArray(updates.photos)) {
+      const stamped = stampPhotos(req.user, request.photos, updates.photos);
+      updates.photos = ['admin', 'manager'].includes(role) ? stamped : mergePhotos(request.photos, stamped);
     }
 
     // Admin and manager can edit ALL fields without restriction
@@ -1076,7 +1084,7 @@ app.put('/api/requests/:id', auth, idem, async (req, res) => {
     );
     return { request, updated: result.rows[0] };
     });
-    if (out.fail) return res.status(out.fail[0]).json(out.fail[1]);
+    if (out.fail) return sendFail(req, res, out.fail);
     const { request, updated } = out;
 
     // Мост в Doorium — сразу после сохранения, до уведомлений
@@ -1085,7 +1093,7 @@ app.put('/api/requests/:id', auth, idem, async (req, res) => {
     // === УВЕДОМЛЕНИЯ (PUSH) — не задерживают и не срывают сохранение ===
     push.dispatch(requestUpdateEvents(request, updated, role, { status: statusLabels, type: typeLabels }));
 
-    res.json(updated);
+    res.json(requestForRole(req.user, updated));
   } catch (err) {
     console.error('Update request error:', err);
     res.status(500).json({ error: 'Ошибка обновления заявки' });
@@ -1093,11 +1101,10 @@ app.put('/api/requests/:id', auth, idem, async (req, res) => {
 });
 
 // === Комментарии к заявкам ===
-const COMMENT_STAGES = ['measurement', 'installation', 'general'];
 
 // db + share: читаем внутри транзакции и держим заявку от переназначения до конца сохранения
 async function loadRequestForComment(id, db = pool, share = false) {
-  const { rows } = await db.query(`SELECT id, status, partner_id, measurer_id, installer_id, installer_2_id, installer_3_id, installer_4_id, number FROM requests WHERE id = $1${share ? ' FOR SHARE' : ''}`, [id]);
+  const { rows } = await db.query(`SELECT id, type, status, partner_id, measurer_id, installer_id, installer_2_id, installer_3_id, installer_4_id, number FROM requests WHERE id = $1${share ? ' FOR SHARE' : ''}`, [id]);
   return rows[0] || null;
 }
 
@@ -1125,7 +1132,7 @@ app.get('/api/requests/:id/comments', auth, async (req, res) => {
        ORDER BY c.created_at ASC`,
       [req.params.id]
     );
-    res.json(rows.map(r => ({
+    res.json(rows.filter((r) => commentVisible(req.user.role, r, request.type)).map(r => commentForRole(req.user.role, {
       id: r.id,
       request_id: r.request_id,
       author_id: r.author_id,
@@ -1135,7 +1142,7 @@ app.get('/api/requests/:id/comments', auth, async (req, res) => {
       text: r.text,
       created_at: r.created_at,
       updated_at: r.updated_at,
-    })));
+    }))));
   } catch (err) {
     console.error('Get comments error:', err);
     res.status(500).json({ error: 'Ошибка загрузки комментариев: ' + err.message });
@@ -1149,12 +1156,14 @@ app.post('/api/requests/:id/comments', auth, idem, async (req, res) => {
     if (!request) return res.status(404).json({ error: 'Заявка не найдена' });
     if (!canViewRequest(req.user, request)) return res.status(403).json({ error: 'Нет доступа' });
     const problem = executorProblem(req.user, request, canViewRequest);
-    if (problem) return res.status(problem.fail[0]).json(problem.fail[1]);
+    if (problem) return sendFail(req, res, problem.fail);
 
     const text = typeof req.body.text === 'string' ? req.body.text.trim() : '';
     if (!text) return res.status(400).json({ error: 'Комментарий пустой' });
     if (text.length > 5000) return res.status(400).json({ error: 'Комментарий слишком длинный' });
-    const stage = COMMENT_STAGES.includes(req.body.stage) ? req.body.stage : 'general';
+    // Замерщик пишет в этап замера, монтажник — в этап монтажа
+    const stage = commentStage(req.user.role, req.body.stage);
+    if (!stage) return res.status(403).json({ error: 'Комментарий к этому этапу вам недоступен', code: 'stage_forbidden' });
 
     const { rows } = await pool.query(
       `INSERT INTO request_comments (request_id, author_id, author_name, author_role, stage, text)
@@ -1194,14 +1203,15 @@ app.put('/api/comments/:commentId', auth, idem, async (req, res) => {
       if (locked.fail) return locked;
       const text = typeof req.body.text === 'string' ? req.body.text.trim() : '';
       if (!text) return fail(400, { error: 'Комментарий пустой' });
-      const stage = COMMENT_STAGES.includes(req.body.stage) ? req.body.stage : locked.comment.stage;
+      const stage = commentStage(req.user.role, req.body.stage, locked.comment.stage);
+      if (!stage) return fail(403, { error: 'Комментарий к этому этапу вам недоступен', code: 'stage_forbidden' });
       const { rows } = await db.query(
         'UPDATE request_comments SET text = $1, stage = $2, updated_at = NOW() WHERE id = $3 RETURNING *',
         [text, stage, req.params.commentId]
       );
       return { row: rows[0] };
     });
-    if (out.fail) return res.status(out.fail[0]).json(out.fail[1]);
+    if (out.fail) return sendFail(req, res, out.fail);
     res.json(out.row);
   } catch (err) {
     console.error('Update comment error:', err);
@@ -1218,7 +1228,7 @@ app.delete('/api/comments/:commentId', auth, idem, async (req, res) => {
       await db.query('DELETE FROM request_comments WHERE id = $1', [req.params.commentId]);
       return {};
     });
-    if (out.fail) return res.status(out.fail[0]).json(out.fail[1]);
+    if (out.fail) return sendFail(req, res, out.fail);
     res.json({ success: true });
   } catch (err) {
     console.error('Delete comment error:', err);
@@ -1328,7 +1338,7 @@ app.post('/api/estimates', auth, idem, async (req, res) => {
     // Исполнитель привязывает смету только к заявке, которая сейчас назначена ему и не отменена
     if (request_id && ['measurer', 'installer'].includes(req.user.role)) {
       const problem = executorProblem(req.user, await loadRequestForComment(request_id), canViewRequest);
-      if (problem) return res.status(problem.fail[0]).json(problem.fail[1]);
+      if (problem) return sendFail(req, res, problem.fail);
     }
     // Номер — следующий после наибольшего: после удаления сметы счёт по количеству выдавал уже занятый номер
     const countResult = await pool.query("SELECT COALESCE(MAX(CAST(SUBSTRING(number FROM 5) AS INTEGER)), 0) AS count FROM estimates WHERE number ~ '^EST-[0-9]+$'");
@@ -1372,7 +1382,7 @@ app.put('/api/estimates/:id', auth, idem, async (req, res) => {
       );
       return { row: rows[0] };
     });
-    if (out.fail) return res.status(out.fail[0]).json(out.fail[1]);
+    if (out.fail) return sendFail(req, res, out.fail);
     res.json(out.row);
   } catch (err) {
     console.error('Update estimate error:', err);
@@ -1389,7 +1399,7 @@ app.delete('/api/estimates/:id', auth, idem, async (req, res) => {
       if (locked.estimate) await db.query('DELETE FROM estimates WHERE id = $1', [req.params.id]);
       return {};
     });
-    if (out.fail) return res.status(out.fail[0]).json(out.fail[1]);
+    if (out.fail) return sendFail(req, res, out.fail);
     res.json({ success: true });
   } catch (err) {
     console.error('Delete estimate error:', err);
@@ -1424,7 +1434,7 @@ app.delete("/api/requests/:id", auth, idem, async (req, res) => {
       await db.query("DELETE FROM requests WHERE id = $1", [id]);
       return {};
     });
-    if (out.fail) return res.status(out.fail[0]).json(out.fail[1]);
+    if (out.fail) return sendFail(req, res, out.fail);
     res.json({ success: true });
   } catch (err) {
     console.error("Delete request error:", err);
