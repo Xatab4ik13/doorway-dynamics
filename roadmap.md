@@ -29,6 +29,6 @@ Offline sync support for the iOS app (16.12.2026): Idempotency-Key, X-Expected-U
 Role-based visibility and attachment sources (17.12.2026): partner files stage=partner + source, installer gets no partner data, measurer gets partner+measurement files and measurement comments, hidden files kept on save.
 
 - [x] Backend (requestAccess.js), CRM form and comments, tests, docs/sync-api.md §6.
-- [ ] User deploys to Yandex and rebuilds the site.
+- [x] Deployed to Yandex 17.12.2026 (40fe24a), site rebuilt, health 200.
 - [ ] User runs backend/migrations/photo_sources.sql (relabels old partner files by upload log and by folder+time; backup table requests_photos_backup_1712). Not run against a real database yet.
 - [ ] Not done: /api/files links stay readable without sign-in (unguessable names); closing them needs signed links in CRM and the app.
