@@ -230,7 +230,6 @@ app.post('/api/upload', auth, upload.single('file'), idem, async (req, res) => {
       Key: key,
       Body: req.file.buffer,
       ContentType: req.file.mimetype,
-      ACL: 'public-read',
     }));
     res.json({ url: buildFileUrl(req, key), key });
   } catch (err) {
@@ -615,7 +614,6 @@ app.post('/api/upload/reclamation', upload.single('file'), async (req, res) => {
       Key: key,
       Body: req.file.buffer,
       ContentType: req.file.mimetype,
-      ACL: 'public-read',
     }));
     const url = buildFileUrl(req, key);
     res.json({ url, key });
