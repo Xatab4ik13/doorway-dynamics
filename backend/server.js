@@ -1142,7 +1142,7 @@ app.get('/api/requests/:id/comments', auth, async (req, res) => {
       text: r.text,
       created_at: r.created_at,
       updated_at: r.updated_at,
-    }))));
+    })));
   } catch (err) {
     console.error('Get comments error:', err);
     res.status(500).json({ error: 'Ошибка загрузки комментариев: ' + err.message });
