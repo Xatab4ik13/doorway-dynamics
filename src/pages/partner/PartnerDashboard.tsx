@@ -8,6 +8,7 @@ import { formatDate } from "@/lib/formatDate";
 import { useRequests, type ApiRequest } from "@/hooks/useRequests";
 import { useAuth } from "@/contexts/AuthContext";
 import RequestDetailModal from "@/components/dashboard/RequestDetailModal";
+import { useCommentRequest } from "@/hooks/useCommentRequest";
 
 const PartnerDashboard = () => {
   const { user } = useAuth();
@@ -17,6 +18,7 @@ const PartnerDashboard = () => {
   const [search, setSearch] = useState(searchFromUrl);
   const [filterType, setFilterType] = useState<"all" | RequestType>("all");
   const [selectedRequest, setSelectedRequest] = useState<ApiRequest | null>(null);
+  useCommentRequest(user?.id, selectedRequest?.id, setSelectedRequest);
 
   useEffect(() => { document.title = "Мои заявки — Партнёр"; }, []);
 

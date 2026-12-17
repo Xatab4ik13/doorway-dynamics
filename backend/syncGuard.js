@@ -1,6 +1,7 @@
 // Защита офлайн-синхронизации: повтор запроса по Idempotency-Key, версия записи
 // по X-Expected-Updated-At и проверка, что исполнитель всё ещё вправе менять заявку.
 const crypto = require('crypto');
+const { requestForRole } = require('./requestAccess');
 
 const KEY_MAX = 200;
 const TAKEOVER_MINUTES = 5; // незавершённый ключ старше этого считается брошенным (сервер упал посреди запроса)
@@ -53,8 +54,15 @@ function createIdempotency({ pool, log = console }) {
           return res.status(422).json({ error: 'Этот Idempotency-Key уже использован для другого запроса', code: 'idempotency_key_reused' });
         }
         if (prev && prev.status_code != null) {
+          // Ответ мог быть сохранён до изменения прав. Повтор не проходит через обработчик заявки.
+          const isRequest = (method === 'POST' && /^\/api\/requests\/?$/i.test(path)) ||
+            (method === 'PUT' && /^\/api\/requests\/[^/]+\/?$/i.test(path));
+          const body = prev.response;
+          const result = isRequest && body && typeof body === 'object' && !Array.isArray(body)
+            ? requestForRole(req.user, body)
+            : body;
           res.set('Idempotent-Replayed', 'true');
-          return res.status(prev.status_code).json(prev.response);
+          return res.status(prev.status_code).json(result);
         }
         const takeover = prev ? await pool.query(
           `UPDATE idempotency_keys SET created_at = NOW()

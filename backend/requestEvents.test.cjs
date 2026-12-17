@@ -1,6 +1,6 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { requestUpdateEvents } = require('./requestEvents');
+const { requestUpdateEvents, commentCreatedEvents } = require('./requestEvents');
 
 const base = {
   id: 'r1', number: 'REQ-1842', type: 'installation', status: 'installer_assigned',
@@ -102,4 +102,38 @@ test('смена статуса — партнёру, завершение ра�
   const events = run({ partner_id: 'p1' }, { partner_id: 'p1', status: 'closed' });
   assert.deepEqual(users(events), ['p1:status_changed']);
   assert.deepEqual(events.filter((e) => e.roles).map((e) => e.event), ['work_done']);
+});
+
+const assigned = { ...base, partner_id: 'p1', measurer_id: 'm1', installer_id: 'a', installer_2_id: 'b', installer_3_id: 'c', installer_4_id: 'd' };
+const comment = { id: 'c1', author_id: 'boss', stage: 'measurement', text: 'Содержимое комментария' };
+
+test('комментарий к монтажу или рекламации получают все четыре монтажника и партнёр, замерщику карточка недоступна', () => {
+  for (const type of ['installation', 'reclamation']) {
+    const events = commentCreatedEvents({ ...assigned, type }, comment);
+    assert.deepEqual(users(events), ['a:comment_created', 'b:comment_created', 'c:comment_created', 'd:comment_created', 'p1:comment_created']);
+    assert.equal(events.find(e => e.userId === 'd').url, '/installer?highlight=r1');
+    assert.equal(events.find(e => e.userId === 'p1').url, '/partner?search=REQ-1842&comment_request=r1');
+    const staff = events.filter(e => e.roles);
+    assert.deepEqual(staff.map(e => [e.roles[0], e.url, e.excludeUserId]), [
+      ['admin', '/admin/requests?search=REQ-1842&comment_request=r1', 'boss'],
+      ['manager', '/manager?search=REQ-1842&comment_request=r1', 'boss'],
+    ]);
+  }
+});
+
+test('комментарий к замеру получает только назначенный замерщик в доступной ветке, свой комментарий не возвращается', () => {
+  const row = { ...assigned, type: 'measurement' };
+  for (const stage of ['measurement', 'general']) {
+    const events = commentCreatedEvents(row, { ...comment, author_id: 'p1', stage });
+    assert.deepEqual(users(events), ['m1:comment_created']);
+    assert.equal(events.find(e => e.userId === 'm1').url, '/measurer?highlight=r1');
+  }
+  assert.deepEqual(users(commentCreatedEvents(row, { ...comment, stage: 'installation' })), ['p1:comment_created']);
+  assert.deepEqual(users(commentCreatedEvents(row, { ...comment, author_id: 'm1' })), ['p1:comment_created']);
+});
+
+test('повторяющийся монтажник получает один пуш, автор и неназначенные исполнители исключены', () => {
+  const row = { ...assigned, installer_3_id: 'b', installer_4_id: null, partner_id: null };
+  assert.deepEqual(users(commentCreatedEvents(row, { ...comment, author_id: 'a' })), ['b:comment_created']);
+  assert.deepEqual(users(commentCreatedEvents(base, comment)), []);
 });

@@ -211,9 +211,104 @@ test('заявка: замерщик добавляет отчёт — скры�
   assert.deepEqual(saved[3], { url: 'report', stage: 'measurement', source: 'measurer', uploaded_by: 'me' });
 });
 
-test('заявка: отказ монтажнику не раскрывает партнёра в актуальных данных', async () => {
-  const out = await saveRequest({ row: { ...base, partner_id: 'p1', partner_name: 'Салон' }, user: installer, body: { status_comment: 'x' }, expected: '2026-12-15T09:00:00.000Z' });
+test('заявка: монтажник не может изменить стоимость работ', async () => {
+  const out = await saveRequest({ row: base, user: installer, body: { amount: 10 } });
+  assert.equal(out.res.statusCode, 403);
+  assert.equal(out.saved, false);
+});
+
+test('заявка: отказ монтажнику не раскрывает партнёра и стоимость в актуальных данных', async () => {
+  const out = await saveRequest({ row: { ...base, partner_id: 'p1', partner_name: 'Салон', amount: 12000 }, user: installer, body: { status_comment: 'x' }, expected: '2026-12-15T09:00:00.000Z' });
   assert.equal(out.res.statusCode, 409);
   assert.equal('partner_id' in out.res.body.current, false);
   assert.equal('partner_name' in out.res.body.current, false);
+  assert.equal('amount' in out.res.body.current, false);
+  assert.equal(out.saved, false);
+});
+
+// Настоящий обработчик POST и idem. Подменяем только хранилище и доставку.
+function commentEndpoint(dispatchError = false) {
+  const pool = fakePool();
+  const idem = createIdempotency({ pool }).middleware;
+  const calls = [];
+  const current = { ...base, partner_id: 'shop', number: 'REQ-8' };
+  let handler;
+  let commitFails = false;
+  const db = {
+    async query(sql, params) {
+      if (sql.startsWith('SELECT') && sql.endsWith('FOR SHARE')) return { rows: [current] };
+      if (sql.startsWith('INSERT INTO request_comments')) {
+        calls.push('insert');
+        return { rows: [{ id: 'c1', request_id: params[0], author_id: params[1], stage: params[4], text: params[5] }] };
+      }
+      throw new Error('unexpected sql: ' + sql);
+    },
+  };
+  const context = vm.createContext({
+    app: { post(_path, _auth, middleware, fn) { assert.equal(middleware, idem); handler = fn; } },
+    auth: null, idem, ...guard, ...require('./requestAccess'), ...require('./requestEvents'),
+    async withTx(fn) {
+      const result = await fn(db);
+      if (commitFails) throw new Error('rollback');
+      if (!result.fail) calls.push('commit');
+      return result;
+    },
+    push: {
+      dispatch(events) {
+        calls.push(events);
+        if (dispatchError) throw new Error('dispatch');
+      },
+    },
+    console: { error() {} },
+  });
+  vm.runInContext(slice('const sendFail = ', '\n};\n'), context);
+  vm.runInContext(slice('async function loadRequestForComment(', '\n}\n'), context);
+  vm.runInContext(slice('function canViewRequest(', '\n}\n'), context);
+  vm.runInContext(slice("app.post('/api/requests/:id/comments'", '\n});\n'), context);
+  function post(body, failCommit = false) {
+    commitFails = failCommit;
+    return run(idem, { key: 'comment1', path: '/api/requests/r1/comments', user: installer.id }, (req, res) => {
+      Object.assign(req, { params: { id: 'r1' }, user: installer, body });
+      return handler(req, res);
+    });
+  }
+  return { post, calls };
+}
+
+test('комментарий: только после COMMIT, повтор с тем же ключом не дублирует комментарий и пуш', async () => {
+  const { post, calls } = commentEndpoint();
+  const body = { text: ' Сообщение ', stage: 'general', author_id: 'shop' };
+  const first = await post(body);
+  const replay = await post(body);
+  assert.equal(first.res.statusCode, 200);
+  assert.equal(first.res.body.text, 'Сообщение');
+  assert.equal(replay.res.headers['Idempotent-Replayed'], 'true');
+  assert.equal(replay.ran, false);
+  assert.deepEqual(calls.slice(0, 2), ['insert', 'commit']);
+  assert.equal(calls.length, 3);
+  const events = calls[2];
+  assert.equal(events[0].event, 'comment_created');
+  assert.equal(events[0].userId, 'shop');
+  assert.equal(events[0].comment_id, 'c1');
+  assert.equal(events[0].comment_stage, 'installation');
+  assert.equal(events.some(e => e.userId === installer.id), false);
+});
+
+test('комментарий: нет пушей после отказа по правам, пустого текста или отката', async () => {
+  const { post, calls } = commentEndpoint();
+  assert.equal((await post({ text: '   ' })).res.statusCode, 400);
+  assert.equal((await post({ text: 'Сообщение', stage: 'measurement' })).res.statusCode, 403);
+  assert.deepEqual(calls, []);
+  assert.equal((await post({ text: 'Сообщение' }, true)).res.statusCode, 500);
+  assert.deepEqual(calls, ['insert']);
+});
+
+test('комментарий: сбой запуска рассылки не ломает ответ и защиту от повторной записи', async () => {
+  const { post, calls } = commentEndpoint(true);
+  const body = { text: 'Сохранено' };
+  assert.equal((await post(body)).res.statusCode, 200);
+  const again = await post(body);
+  assert.equal(again.ran, false);
+  assert.equal(again.res.body.text, 'Сохранено');
+  assert.equal(calls.length, 3);
 });

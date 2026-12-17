@@ -276,12 +276,6 @@ const InstallerDashboard = () => {
                       </div>
                     )}
 
-                    {selected.amount != null && (
-                      <div className="flex items-center gap-2 px-3 py-2 bg-primary/5 rounded-lg border border-primary/20">
-                        <span className="text-sm font-medium text-primary">{selected.amount.toLocaleString("ru-RU")} ₽</span>
-                      </div>
-                    )}
-
                     {selected.notes && (
                       <div className="p-4 rounded-xl bg-accent/30 border border-border">
                         <p className="text-[10px] font-medium text-muted-foreground mb-1 uppercase tracking-wider">Заметки</p>

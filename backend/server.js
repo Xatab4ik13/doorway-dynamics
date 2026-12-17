@@ -32,7 +32,7 @@ function normalizePhone(phone) {
 
 // === Уведомления: только PUSH (Web Push, APNs, FCM). SMS и Telegram не используются ===
 const { createPush, validateDevice } = require('./push');
-const { requestUpdateEvents } = require('./requestEvents');
+const { requestUpdateEvents, commentCreatedEvents } = require('./requestEvents');
 // Офлайн-синхронизация: повтор по Idempotency-Key, версия по X-Expected-Updated-At
 const { requestForRole, stampPhotos, commentVisible, commentForRole, commentStage } = require('./requestAccess');
 // Отказ: если в теле есть актуальная заявка, отдаём её в виде, разрешённом роли
@@ -207,6 +207,10 @@ const auth = async (req, res, next) => {
   req.user = user;
   next();
 };
+
+// Поиск адресов доступен только действующей сессии. Подсказки не меняют заявки.
+const { createAddressSuggestions } = require('./addressSuggestions');
+app.post('/api/addresses/suggest', auth, createAddressSuggestions());
 
 app.get('/health', async (req, res) => {
   try {
@@ -967,7 +971,7 @@ app.put('/api/requests/:id', auth, idem, async (req, res) => {
     if (['measurer', 'installer'].includes(role)) {
       // Заявку могли переназначить, пока исполнитель был без связи
       if (!canViewRequest(req.user, request)) return executorProblem(req.user, request, canViewRequest);
-      const forbidden = Object.keys(updates).filter(k => !executorAllowed.includes(k));
+      const forbidden = Object.keys(updates).filter(k => !executorAllowed.includes(k) || (role === 'installer' && k === 'amount'));
       if (forbidden.length > 0) {
         return fail(403, { error: `Вам недоступно изменение: ${forbidden.join(', ')}` });
       }
@@ -1152,25 +1156,36 @@ app.get('/api/requests/:id/comments', auth, async (req, res) => {
 // Добавить комментарий
 app.post('/api/requests/:id/comments', auth, idem, async (req, res) => {
   try {
-    const request = await loadRequestForComment(req.params.id);
-    if (!request) return res.status(404).json({ error: 'Заявка не найдена' });
-    if (!canViewRequest(req.user, request)) return res.status(403).json({ error: 'Нет доступа' });
-    const problem = executorProblem(req.user, request, canViewRequest);
-    if (problem) return sendFail(req, res, problem.fail);
+    const out = await withTx(async (db) => {
+      // Назначения не могут измениться между проверкой прав и записью комментария.
+      const request = await loadRequestForComment(req.params.id, db, true);
+      if (!request) return fail(404, { error: 'Заявка не найдена' });
+      if (!canViewRequest(req.user, request)) return fail(403, { error: 'Нет доступа' });
+      const problem = executorProblem(req.user, request, canViewRequest);
+      if (problem) return problem;
 
-    const text = typeof req.body.text === 'string' ? req.body.text.trim() : '';
-    if (!text) return res.status(400).json({ error: 'Комментарий пустой' });
-    if (text.length > 5000) return res.status(400).json({ error: 'Комментарий слишком длинный' });
-    // Замерщик пишет в этап замера, монтажник — в этап монтажа
-    const stage = commentStage(req.user.role, req.body.stage);
-    if (!stage) return res.status(403).json({ error: 'Комментарий к этому этапу вам недоступен', code: 'stage_forbidden' });
+      const text = typeof req.body.text === 'string' ? req.body.text.trim() : '';
+      if (!text) return fail(400, { error: 'Комментарий пустой' });
+      if (text.length > 5000) return fail(400, { error: 'Комментарий слишком длинный' });
+      const stage = commentStage(req.user.role, req.body.stage);
+      if (!stage) return fail(403, { error: 'Комментарий к этому этапу вам недоступен', code: 'stage_forbidden' });
 
-    const { rows } = await pool.query(
-      `INSERT INTO request_comments (request_id, author_id, author_name, author_role, stage, text)
-       VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
-      [req.params.id, req.user.id, req.user.name || null, req.user.role, stage, text]
-    );
-    res.json({ ...rows[0], author_name: req.user.name, author_role: req.user.role });
+      const { rows } = await db.query(
+        `INSERT INTO request_comments (request_id, author_id, author_name, author_role, stage, text)
+         VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
+        [req.params.id, req.user.id, req.user.name || null, req.user.role, stage, text]
+      );
+      return { request, comment: rows[0] };
+    });
+    if (out.fail) return sendFail(req, res, out.fail);
+    // Только после COMMIT. Повтор с тем же ключом возвращает ответ в idem, не заходя сюда.
+    try {
+      push.dispatch(commentCreatedEvents(out.request, out.comment));
+    } catch (err) {
+      // Сбой подготовки рассылки не превращает уже сохранённый комментарий в ошибку.
+      console.error('Comment push error:', err.message);
+    }
+    res.json({ ...out.comment, author_name: req.user.name, author_role: req.user.role });
   } catch (err) {
     console.error('Create comment error:', err);
     res.status(500).json({ error: 'Ошибка добавления комментария: ' + err.message });

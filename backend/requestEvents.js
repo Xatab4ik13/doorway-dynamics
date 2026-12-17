@@ -1,11 +1,11 @@
-// Кому и какое PUSH-уведомление отправить после сохранения заявки.
-// Чистая функция: сравнивает заявку до и после сохранения, ничего не отправляет.
+// Получатели и содержимое уведомлений. Доставка выполняется отдельно в push.dispatch.
+const { commentVisible } = require('./requestAccess');
 
 const INSTALLER_SLOTS = ['installer_id', 'installer_2_id', 'installer_3_id', 'installer_4_id'];
 
 const EVENTS = [
   'measurement_assigned', 'installation_assigned', 'reclamation_assigned', 'executor_removed',
-  'date_assigned', 'date_changed', 'request_cancelled',
+  'date_assigned', 'date_changed', 'request_cancelled', 'comment_created',
   // события для менеджеров, администраторов и партнёров
   'request_created', 'work_done', 'status_changed', 'user_registered', 'partner_form', 'test',
 ];
@@ -113,4 +113,35 @@ function requestUpdateEvents(before, after, actorRole, labels = {}) {
   return out;
 }
 
-module.exports = { requestUpdateEvents, formatDate, INSTALLER_SLOTS, EVENTS };
+// Только для нового комментария. Берём авторство и этап из сохранённой строки.
+function commentCreatedEvents(request, comment) {
+  const author = id(comment.author_id);
+  const highlight = encodeURIComponent(request.id);
+  const query = `search=${encodeURIComponent(request.number)}&comment_request=${highlight}`;
+  const base = {
+    event: 'comment_created', title: 'Новый комментарий', body: `Заявка ${request.number}`,
+    request_id: String(request.id), request_number: request.number,
+    comment_id: String(comment.id), comment_stage: comment.stage,
+  };
+  const out = [];
+  function assigned(role, userIds, url) {
+    if (!commentVisible(role, comment, request.type)) return;
+    for (const userId of new Set(userIds)) {
+      if (userId && userId !== author) out.push({ ...base, userId, expectedRole: role, url });
+    }
+  }
+  // В карточке могут оставаться назначения от другого этапа. В приложении
+  // замерщик открывает только замеры, монтажники — монтаж и рекламации.
+  if (request.type === 'measurement') {
+    assigned('measurer', [id(request.measurer_id)], `/measurer?highlight=${highlight}`);
+  } else if (request.type === 'installation' || request.type === 'reclamation') {
+    assigned('installer', installersOf(request), `/installer?highlight=${highlight}`);
+  }
+  assigned('partner', [id(request.partner_id)], `/partner?${query}`);
+  // У менеджера нет доступа к /admin/requests.
+  out.push({ ...base, roles: ['admin'], excludeUserId: author, url: `/admin/requests?${query}` });
+  out.push({ ...base, roles: ['manager'], excludeUserId: author, url: `/manager?${query}` });
+  return out;
+}
+
+module.exports = { requestUpdateEvents, commentCreatedEvents, formatDate, INSTALLER_SLOTS, EVENTS };

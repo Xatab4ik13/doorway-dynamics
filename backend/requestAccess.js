@@ -35,6 +35,7 @@ function requestForRole(user, row) {
   if (user.role === 'installer') {
     // монтажнику не отдаём ни имя, ни контакты, ни идентификатор партнёра
     delete out.partner_id; delete out.partner_name; delete out.partner_phone;
+    delete out.amount; // стоимость из CRM не относится к собственной смете монтажника
   } else if (user.role === 'measurer') {
     delete out.partner_phone; // замерщик видит только название партнёра
   }

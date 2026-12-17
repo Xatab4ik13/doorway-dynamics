@@ -189,3 +189,41 @@ test('за одно сохранение сотрудник получает о�
   ]);
   assert.deepEqual(sent.sort(), ['e1:measurement_assigned', 'e2:date_assigned']);
 });
+
+test('пуш комментария не раскрывает текст, имя, адрес, данные партнёра или стоимость ни в одном канале', () => {
+  const { commentCreatedEvents } = require('./requestEvents');
+  const [e] = commentCreatedEvents({
+    id: 'r1', number: 'REQ-1842', type: 'installation', installer_id: 'a', partner_id: 'p1',
+    client_name: 'Иван', client_address: 'Улица Лесная', partner_name: 'Салон', amount: 12000,
+  }, { id: 42, stage: 'installation', author_id: 'p1', author_name: 'Иванов', text: 'Текст сообщения' });
+  const fields = {
+    event: 'comment_created', role: 'installer', request_id: 'r1', request_number: 'REQ-1842',
+    comment_id: '42', comment_stage: 'installation',
+  };
+  const alert = { title: 'Новый комментарий', body: 'Заявка REQ-1842' };
+  assert.deepEqual(buildWebPayload(e, 'installer'), { ...alert, url: '/installer?highlight=r1', tag: 'primedoor-comment-42', data: fields });
+  assert.deepEqual(buildApnsPayload(e, 'installer'), { aps: { alert, sound: 'default' }, ...fields });
+  assert.deepEqual(buildFcmMessage(e, 'installer', 'tok').message, { token: 'tok', notification: alert, data: fields, android: { priority: 'HIGH' } });
+});
+
+test('рассылка комментария учитывает активность, роль и назначение, исключает автора и дубли', async () => {
+  const { commentCreatedEvents } = require('./requestEvents');
+  const roles = {
+    owner: 'admin', manager: 'manager', otherManager: 'manager', shop: 'partner', otherShop: 'partner',
+    worker: 'installer', disabled: 'installer', colleague: 'installer', changedRole: 'measurer', former: 'installer',
+  };
+  const users = Object.entries(roles).map(([id, role]) => ({ id, role, active: id !== 'disabled' }));
+  const request = {
+    id: 'r1', number: 'REQ-8', type: 'installation', partner_id: 'shop',
+    installer_id: 'worker', installer_2_id: 'worker', installer_3_id: 'disabled', installer_4_id: 'changedRole',
+  };
+  const eligible = ['owner', 'manager', 'otherManager', 'shop', 'worker'];
+  for (const author of eligible) {
+    const db = fakeDb({ users, subs: users.map(u => ({ user_id: u.id, endpoint: u.id })) });
+    const sent = [];
+    const push = make(db, { web: async (sub, data) => sent.push([sub.endpoint, JSON.parse(data).data.role]) });
+    const events = commentCreatedEvents(request, { id: 'c1', stage: 'installation', author_id: author });
+    await push.dispatch(events);
+    assert.deepEqual(sent.sort(), eligible.filter(id => id !== author).map(id => [id, roles[id]]).sort());
+  }
+});

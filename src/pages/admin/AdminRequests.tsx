@@ -5,6 +5,7 @@ import { Card, CardContent } from "@/components/ui/card";
 import { statusLabels, statusColors, requestTypeLabels, getStatusLabel, type RequestStatus, type RequestType } from "@/data/mockDashboard";
 import { Download, Briefcase, Plus, MapPin, Link2 } from "lucide-react";
 import RequestDetailModal from "@/components/dashboard/RequestDetailModal";
+import { useCommentRequest } from "@/hooks/useCommentRequest";
 import RequestFilters, { type FilterState, defaultFilters } from "@/components/dashboard/RequestFilters";
 import CreateRequestModal from "@/components/dashboard/CreateRequestModal";
 import Pagination from "@/components/dashboard/Pagination";
@@ -82,6 +83,7 @@ const AdminRequests = () => {
   const { createRequest, deleteRequest, updateRequest } = useRequests(undefined, { actionsOnly: true });
   const [selectedRequest, setSelectedRequest] = useState<ApiRequest | null>(null);
   const [showCreate, setShowCreate] = useState(false);
+  useCommentRequest(user?.id, selectedRequest?.id, setSelectedRequest, showCreate);
 
   useEffect(() => { document.title = "Заявки — Админ-панель"; }, []);
 

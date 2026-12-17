@@ -5,6 +5,7 @@ import { statusLabels, statusColors, requestTypeLabels, getStatusLabel, type Req
 import { ClipboardList, Clock, CheckCircle, AlertTriangle, Briefcase, Loader2, Plus, MapPin } from "lucide-react";
 import { formatDate } from "@/lib/formatDate";
 import RequestDetailModal from "@/components/dashboard/RequestDetailModal";
+import { useCommentRequest } from "@/hooks/useCommentRequest";
 import RequestFilters, { type FilterState, defaultFilters } from "@/components/dashboard/RequestFilters";
 import CreateRequestModal from "@/components/dashboard/CreateRequestModal";
 import Pagination from "@/components/dashboard/Pagination";
@@ -38,6 +39,7 @@ const ManagerDashboard = () => {
   const { requests: allRequests, createRequest, updateRequest } = useRequests("quick=overdue", { pollMs: 60000 });
   const [selectedRequest, setSelectedRequest] = useState<ApiRequest | null>(null);
   const [showCreate, setShowCreate] = useState(false);
+  useCommentRequest(user?.id, selectedRequest?.id, setSelectedRequest, showCreate);
 
   useEffect(() => { document.title = "Заявки — Менеджер"; }, []);
 

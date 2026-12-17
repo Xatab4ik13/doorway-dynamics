@@ -22,11 +22,16 @@ function messageData(msg, role) {
   const data = { event: msg.event || 'test', role: role || '' };
   if (msg.request_id) data.request_id = String(msg.request_id);
   if (msg.request_number) data.request_number = String(msg.request_number);
+  if (msg.comment_id) data.comment_id = String(msg.comment_id);
+  if (msg.comment_stage) data.comment_stage = String(msg.comment_stage);
   return data;
 }
 
 function buildWebPayload(msg, role) {
-  return { title: msg.title, body: msg.body, url: msg.url || '/', data: messageData(msg, role) };
+  const payload = { title: msg.title, body: msg.body, url: msg.url || '/', data: messageData(msg, role) };
+  // У sw-push.js один общий tag по умолчанию. Разные сообщения не должны вытеснять друг друга.
+  if (msg.comment_id) payload.tag = `primedoor-comment-${msg.comment_id}`;
+  return payload;
 }
 
 function buildApnsPayload(msg, role) {
@@ -323,7 +328,10 @@ function createPush({ pool, webpush, env = process.env, fetchImpl = (...a) => fe
       for (const e of ordered) {
         try {
           const found = e.roles ? await activeUsersByRole(e.roles) : await activeUsersById([e.userId]);
-          const users = found.filter((u) => !notified.has(String(u.id)));
+          const users = found.filter((u) =>
+            (!e.expectedRole || u.role === e.expectedRole) &&
+            String(u.id) !== e.excludeUserId && !notified.has(String(u.id))
+          );
           users.forEach((u) => notified.add(String(u.id)));
           // доставка не ждёт предыдущих событий: повторы у одного получателя не задерживают остальных
           sends.push(sendToActiveUsers(users, e).catch((err) => console.error('Push dispatch error:', e.event, err.message)));

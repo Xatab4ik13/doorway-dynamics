@@ -2,6 +2,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { requestForRole, stampPhotos, commentVisible, commentForRole, commentStage } = require('./requestAccess');
 const { requestUpdateEvents } = require('./requestEvents');
+const { createIdempotency } = require('./syncGuard');
 
 const row = {
   id: 'r1', number: 'REQ-1', type: 'installation', client_name: 'Иван', client_address: 'Москва',
@@ -20,6 +21,63 @@ test('монтажник не получает имя, телефон и иде�
   assert.equal(JSON.stringify(out).includes('p1'), false);
   assert.equal(JSON.stringify(out).includes('Салон'), false);
   assert.equal(out.photos.length, 4);
+});
+
+test('стоимость работ из CRM закрыта только для монтажников', () => {
+  for (const amount of [0, '34450.75', 9670, null]) {
+    for (const type of ['installation', 'reclamation']) {
+      const request = { ...row, amount, type, status: 'closed' };
+      const result = requestForRole({ id: 'in', role: 'installer' }, request);
+      assert.equal('amount' in result, false);
+      assert.equal(request.amount, amount);
+      for (const role of ['partner', 'manager', 'admin', 'measurer']) {
+        assert.equal(requestForRole({ role }, request).amount, amount);
+      }
+    }
+  }
+});
+
+async function replay(method, path, response, role = 'installer') {
+  const pool = {
+    async query(sql) {
+      if (sql.startsWith('INSERT')) return { rows: [] };
+      assert.match(sql, /^SELECT method/);
+      return { rows: [{ method, path, status_code: 200, response }] };
+    },
+  };
+  const req = { user: { id: 'in', role }, method, path, headers: { 'idempotency-key': 'old-key' } };
+  const res = {
+    set(k, v) { this[k] = v; },
+    status(code) { this.statusCode = code; return this; },
+    json(body) { this.body = body; },
+  };
+  await createIdempotency({ pool }).middleware(req, res, () => assert.fail('повторная запись'));
+  assert.equal(res['Idempotent-Replayed'], 'true');
+  assert.equal(res.statusCode, 200);
+  return res.body;
+}
+
+test('старый ответ создания или обновления заявки учитывает текущие права при повторе', async () => {
+  const saved = { ...row, amount: '44155.00' };
+  for (const [method, path] of [['POST', '/api/requests'], ['PUT', '/api/requests/r1'], ['PUT', '/API/requests/r1/']]) {
+    const response = await replay(method, path, saved);
+    assert.equal('amount' in response, false);
+    assert.equal('partner_id' in response, false);
+    assert.equal(response.id, row.id);
+    assert.equal((await replay(method, path, saved, 'partner')).amount, saved.amount);
+  }
+  assert.equal(saved.amount, '44155.00');
+  assert.equal(saved.partner_id, row.partner_id);
+});
+
+test('при повторе ответ сметы, комментария, загрузки или удаления сохраняется без изменений', async () => {
+  const saved = { id: 'r1', amount: 8400, photos: row.photos };
+  for (const [method, path] of [
+    ['POST', '/api/estimates'], ['PUT', '/api/estimates/e1'], ['POST', '/api/requests/r1/comments'],
+    ['PUT', '/api/comments/c1'], ['POST', '/api/upload'], ['DELETE', '/api/requests/r1'],
+  ]) {
+    assert.equal(await replay(method, path, saved), saved);
+  }
 });
 
 test('замерщик видит название партнёра без телефона, файлы партнёра и замера, но не монтажа', () => {

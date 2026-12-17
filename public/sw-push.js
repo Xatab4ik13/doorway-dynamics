@@ -19,7 +19,7 @@ self.addEventListener("push", (event) => {
       badge: "/favicon.png",
       tag: tag || "primedoor-notification",
       renotify: true,
-      data: { url: url || "/" },
+      data: { url: url || "/", event: payload.data?.event },
       vibrate: [200, 100, 200],
     })
   );
@@ -29,6 +29,14 @@ self.addEventListener("notificationclick", (event) => {
   event.notification.close();
 
   const targetUrl = new URL(event.notification.data?.url || "/", self.location.origin).href;
+
+  // Не перезагружаем вкладку с несохранённой формой при ответе на комментарий.
+  if (event.notification.data?.event === "comment_created") {
+    if (new URL(targetUrl).origin === self.location.origin) {
+      event.waitUntil(self.clients.openWindow(targetUrl));
+    }
+    return;
+  }
 
   event.waitUntil(
     self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((clientList) => {
