@@ -137,3 +137,30 @@ test('повторяющийся монтажник получает один п
   assert.deepEqual(users(commentCreatedEvents(row, { ...comment, author_id: 'a' })), ['b:comment_created']);
   assert.deepEqual(users(commentCreatedEvents(base, comment)), []);
 });
+
+test('монтаж из замера уведомляет партнёра исходного замера, даже если у монтажа другой партнёр', () => {
+  const { requestCreatedEvents, EVENTS } = require('./requestEvents');
+  const events = requestCreatedEvents({ ...base, partner_id: 'other' }, { type: 'measurement', partner_id: 'p1' });
+  assert.ok(EVENTS.includes('measurement_to_installation'));
+  assert.deepEqual(users(events), ['p1:measurement_to_installation']);
+  assert.deepEqual(events.find(e => e.userId), {
+    userId: 'p1', expectedRole: 'partner', event: 'measurement_to_installation',
+    title: 'Заявка передана на монтаж', body: 'Заявка REQ-1842',
+    url: '/partner?search=REQ-1842', request_id: 'r1', request_number: 'REQ-1842',
+  });
+  assert.deepEqual(events.filter(e => e.roles).map(e => [e.roles, e.event]), [[['admin', 'manager'], 'request_created']]);
+});
+
+test('новый монтаж без замера, повторный замер и рекламация не дают события передачи на монтаж', () => {
+  const { requestCreatedEvents } = require('./requestEvents');
+  for (const [request, parent] of [
+    [base, undefined], [base, { type: 'installation', partner_id: 'p1' }],
+    [base, { type: 'measurement', partner_id: null }],
+    [{ ...base, type: 'measurement' }, { type: 'measurement', partner_id: 'p1' }],
+    [{ ...base, type: 'reclamation' }, { type: 'measurement', partner_id: 'p1' }],
+  ]) {
+    const events = requestCreatedEvents(request, parent);
+    assert.equal(events.length, 1);
+    assert.equal(events[0].event, 'request_created');
+  }
+});

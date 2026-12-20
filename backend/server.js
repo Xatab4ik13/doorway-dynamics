@@ -32,7 +32,7 @@ function normalizePhone(phone) {
 
 // === Уведомления: только PUSH (Web Push, APNs, FCM). SMS и Telegram не используются ===
 const { createPush, validateDevice } = require('./push');
-const { requestUpdateEvents, commentCreatedEvents } = require('./requestEvents');
+const { requestUpdateEvents, requestCreatedEvents, commentCreatedEvents } = require('./requestEvents');
 // Офлайн-синхронизация: повтор по Idempotency-Key, версия по X-Expected-Updated-At
 const { requestForRole, stampPhotos, commentVisible, commentForRole, commentStage } = require('./requestAccess');
 // Отказ: если в теле есть актуальная заявка, отдаём её в виде, разрешённом роли
@@ -834,11 +834,12 @@ app.post('/api/requests', auth, idem, async (req, res) => {
       }
     }
 
+    let parentRow;
     // Перенос файлов из родительской заявки с сохранением этапа (замер / монтаж)
     if (parent_request_id) {
       try {
-        const parent = await pool.query('SELECT type, photos FROM requests WHERE id = $1', [parent_request_id]);
-        const parentRow = parent.rows[0];
+        const parent = await pool.query('SELECT type, photos, partner_id FROM requests WHERE id = $1', [parent_request_id]);
+        parentRow = parent.rows[0];
         if (parentRow && Array.isArray(parentRow.photos) && parentRow.photos.length) {
           const parentStage = parentRow.type === 'measurement' ? 'measurement' : 'installation';
           const inherited = parentRow.photos.map((p) => ({ ...p, stage: p.stage || parentStage }));
@@ -854,8 +855,13 @@ app.post('/api/requests', auth, idem, async (req, res) => {
       }
     }
 
-    // Уведомление менеджерам и админам
-    push.dispatch([{ roles: ['admin', 'manager'], event: 'request_created', title: `Новая заявка ${req_data.number}`, body: `${req_data.client_name} — ${req_data.client_address}`, url: `/admin/requests?search=${encodeURIComponent(req_data.number)}`, request_id: req_data.id, request_number: req_data.number }]);
+    // Повтор по Idempotency-Key не входит в обработчик и не запускает рассылку.
+    // Сбой запуска PUSH не должен превратить сохранённую заявку в ошибку.
+    try {
+      push.dispatch(requestCreatedEvents(req_data, parentRow));
+    } catch (e) {
+      console.error('Create request push error:', e.message);
+    }
 
     res.json(requestForRole(req.user, req_data));
   } catch (err) {

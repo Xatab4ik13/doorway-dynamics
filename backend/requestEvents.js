@@ -7,7 +7,7 @@ const EVENTS = [
   'measurement_assigned', 'installation_assigned', 'reclamation_assigned', 'executor_removed',
   'date_assigned', 'date_changed', 'request_cancelled', 'comment_created',
   // события для менеджеров, администраторов и партнёров
-  'request_created', 'work_done', 'status_changed', 'user_registered', 'partner_form', 'test',
+  'request_created', 'measurement_to_installation', 'work_done', 'status_changed', 'user_registered', 'partner_form', 'test',
 ];
 
 const id = (v) => (v === null || v === undefined || v === '' ? null : String(v));
@@ -113,6 +113,21 @@ function requestUpdateEvents(before, after, actorRole, labels = {}) {
   return out;
 }
 
+// Только при создании: партнёр берётся из исходного замера, а не из тела запроса.
+function requestCreatedEvents(request, parent) {
+  const out = [{ roles: ['admin', 'manager'], event: 'request_created',
+    title: `Новая заявка ${request.number}`, body: `${request.client_name} — ${request.client_address}`,
+    url: `/admin/requests?search=${encodeURIComponent(request.number)}`,
+    request_id: request.id, request_number: request.number }];
+  if (request.type === 'installation' && parent?.type === 'measurement' && parent.partner_id) {
+    out.push({ userId: id(parent.partner_id), expectedRole: 'partner',
+      event: 'measurement_to_installation', title: 'Заявка передана на монтаж',
+      body: `Заявка ${request.number}`, url: `/partner?search=${encodeURIComponent(request.number)}`,
+      request_id: String(request.id), request_number: request.number });
+  }
+  return out;
+}
+
 // Только для нового комментария. Берём авторство и этап из сохранённой строки.
 function commentCreatedEvents(request, comment) {
   const author = id(comment.author_id);
@@ -144,4 +159,4 @@ function commentCreatedEvents(request, comment) {
   return out;
 }
 
-module.exports = { requestUpdateEvents, commentCreatedEvents, formatDate, INSTALLER_SLOTS, EVENTS };
+module.exports = { requestUpdateEvents, requestCreatedEvents, commentCreatedEvents, formatDate, INSTALLER_SLOTS, EVENTS };

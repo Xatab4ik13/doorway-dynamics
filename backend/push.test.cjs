@@ -227,3 +227,14 @@ test('рассылка комментария учитывает активно�
     assert.deepEqual(sent.sort(), eligible.filter(id => id !== author).map(id => [id, roles[id]]).sort());
   }
 });
+
+test('передача на монтаж: Web Push, APNs и FCM передают новую заявку и role=partner', () => {
+  const { requestCreatedEvents } = require('./requestEvents');
+  const event = requestCreatedEvents({ id: 'new', number: 'REQ-9', type: 'installation' }, { type: 'measurement', partner_id: 'p1' }).find(e => e.userId);
+  const expected = { event: 'measurement_to_installation', request_id: 'new', request_number: 'REQ-9', role: 'partner' };
+  assert.deepEqual(buildWebPayload(event, 'partner').data, expected);
+  const { aps, ...data } = buildApnsPayload(event, 'partner');
+  assert.deepEqual(data, expected);
+  assert.equal(aps.alert.title, 'Заявка передана на монтаж');
+  assert.deepEqual(buildFcmMessage(event, 'partner', 'test-token').message.data, expected);
+});

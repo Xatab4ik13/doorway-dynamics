@@ -312,3 +312,66 @@ test('комментарий: сбой запуска рассылки не ло
   assert.equal(again.res.body.text, 'Сохранено');
   assert.equal(calls.length, 3);
 });
+
+// Настоящий POST /api/requests с idem: без сетевых запросов и рабочего сервера.
+function installationEndpoint({ actor = 'p1', parentPartner = 'p1', dispatchError = false } = {}) {
+  const keys = fakePool();
+  const calls = [];
+  const newRow = { id: 'new-installation', number: 'REQ-9', type: 'installation', partner_id: actor, photos: [] };
+  const pool = { async query(sql, params) {
+    if (sql.includes('idempotency_keys')) return keys.query(sql, params);
+    if (sql.includes('COALESCE(MAX')) return { rows: [{ count: 8 }] };
+    if (sql.startsWith('INSERT INTO requests ')) { calls.push('insert'); return { rows: [{ ...newRow }] }; }
+    if (sql.includes('INSERT INTO request_comments')) return { rows: [] };
+    if (sql.startsWith('SELECT type, photos, partner_id')) return { rows: [{ type: 'measurement', partner_id: parentPartner, photos: [] }] };
+    throw new Error('unexpected sql: ' + sql);
+  } };
+  const idem = createIdempotency({ pool }).middleware;
+  let handler;
+  const context = vm.createContext({
+    app: { post(path, auth, middleware, fn) { assert.equal(middleware, idem); handler = fn; } },
+    auth: null, idem, pool, normalizePhone: v => v, isAllowedCity: () => true,
+    ...require('./requestAccess'), ...require('./requestEvents'),
+    push: { dispatch(events) { calls.push(events); if (dispatchError) throw new Error('push'); } },
+    console: { error() {} },
+  });
+  vm.runInContext(slice("app.post('/api/requests',", '\n});\n'), context);
+  const post = () => run(idem, { key: 'installation-from-measurement', user: actor }, (req, res) => {
+    req.user = { id: actor, role: 'partner' };
+    req.body = { type: 'installation', parent_request_id: 'original-measurement', photos: [] };
+    return handler(req, res);
+  });
+  return { post, calls };
+}
+
+test('монтаж из замера: партнёр-автор получает пуш, повторная синхронизация не создаёт заявку и уведомления', async () => {
+  const { post, calls } = installationEndpoint();
+  const first = await post();
+  const replay = await post();
+  assert.equal(first.res.statusCode, 200);
+  assert.equal(replay.ran, false);
+  assert.equal(replay.res.headers['Idempotent-Replayed'], 'true');
+  assert.equal(calls.filter(c => c === 'insert').length, 1);
+  const sends = calls.filter(Array.isArray);
+  assert.equal(sends.length, 1);
+  assert.equal(sends[0].find(e => e.userId === 'p1').event, 'measurement_to_installation');
+  assert.equal(sends[0].find(e => e.userId === 'p1').request_id, 'new-installation');
+  assert.equal(sends[0].find(e => e.userId === 'p1').request_number, 'REQ-9');
+  assert.deepEqual(sends[0].find(e => e.roles).roles, ['admin', 'manager']);
+});
+
+test('монтаж: получатель — партнёр исходного замера, а не автор новой заявки', async () => {
+  const { post, calls } = installationEndpoint({ actor: 'other' });
+  assert.equal((await post()).res.statusCode, 200);
+  const events = calls.find(Array.isArray);
+  assert.equal(events.find(e => e.userId).userId, 'p1');
+  assert.equal(events.some(e => e.userId === 'other'), false);
+});
+
+test('монтаж: сбой запуска пуша не ломает сохранение и защиту от повторов', async () => {
+  const { post, calls } = installationEndpoint({ dispatchError: true });
+  assert.equal((await post()).res.statusCode, 200);
+  assert.equal((await post()).ran, false);
+  assert.equal(calls.filter(c => c === 'insert').length, 1);
+  assert.equal(calls.filter(Array.isArray).length, 1);
+});

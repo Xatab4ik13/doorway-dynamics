@@ -1,5 +1,10 @@
 # Roadmap
 
+Передача замера на монтаж (20.12.2026).
+
+- [x] Событие measurement_to_installation партнёру исходного замера, тесты повтора синхронизации, сохранение уведомлений сотрудникам (113 тестов проходят).
+- [ ] Пользователь отдельно обновляет рабочий сервер и проверяет доставку на устройство партнёра.
+
 Move to Yandex (primary) with Timeweb as standby — switched 04.12.2026.
 
 - [ ] User checks CRM after the switch: login, save a request, upload a file, send to Doorium.
