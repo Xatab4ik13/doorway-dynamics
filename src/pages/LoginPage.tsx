@@ -311,6 +311,14 @@ const LoginPage = () => {
           </form>
         )}
 
+        <a
+          href="https://primedoor.ru/downloads/PrimeDoor-1.0-3.apk"
+          download="PrimeDoor-1.0-3.apk"
+          className="mx-auto mt-6 flex min-h-[44px] w-full items-center justify-center text-center text-sm font-medium text-foreground underline decoration-foreground/40 underline-offset-4 transition-colors hover:decoration-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-foreground focus-visible:ring-offset-4 focus-visible:ring-offset-background"
+        >
+          <span>Скачать приложение для Android · <span className="whitespace-nowrap">1.0 (3)</span></span>
+        </a>
+
         {/* PWA Install button */}
         {canInstall && !isInstalled && (
           <motion.button
@@ -326,13 +334,13 @@ const LoginPage = () => {
             }}
             className="w-full mt-8 py-3.5 rounded-xl text-sm font-medium bg-foreground text-background flex items-center justify-center gap-2 active:scale-[0.98] transition-transform"
           >
-            <Download size={16} /> Скачать приложение
+            <Download size={16} /> Установить веб-версию
           </motion.button>
         )}
 
         {isInstalled && (
           <p className="text-center text-xs text-muted-foreground mt-6 flex items-center justify-center gap-1.5">
-            ✓ Приложение установлено
+            Веб-версия установлена
           </p>
         )}
 
