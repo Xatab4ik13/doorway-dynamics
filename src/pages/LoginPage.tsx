@@ -312,7 +312,7 @@ const LoginPage = () => {
         )}
 
         <a
-          href="https://primedoor.ru/downloads/PrimeDoor-1.0-3.apk"
+          href="https://api.primedoor.ru/downloads/PrimeDoor-1.0-3.apk"
           download="PrimeDoor-1.0-3.apk"
           className="mx-auto mt-6 flex min-h-[44px] w-full items-center justify-center text-center text-sm font-medium text-foreground underline decoration-foreground/40 underline-offset-4 transition-colors hover:decoration-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-foreground focus-visible:ring-offset-4 focus-visible:ring-offset-background"
         >
