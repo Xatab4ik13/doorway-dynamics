@@ -5,6 +5,7 @@ import { Loader2, Pencil, Trash2, Send, X, Check } from "lucide-react";
 import { formatDateTime } from "@/lib/formatDate";
 
 export interface RequestComment {
+  is_external?: boolean;
   id: string;
   request_id: string;
   author_id?: string | null;
@@ -63,7 +64,7 @@ const RequestComments = ({ requestId, currentUserId, currentUserRole, defaultSta
 
   useEffect(() => { load(); }, [load]);
 
-  const canModify = (c: RequestComment) => isModerator || (!!c.author_id && c.author_id === currentUserId);
+  const canModify = (c: RequestComment) => !c.is_external && (isModerator || (!!c.author_id && c.author_id === currentUserId));
 
   const handleAdd = async (stage: "measurement" | "installation") => {
     const text = (drafts[stage] || "").trim();
