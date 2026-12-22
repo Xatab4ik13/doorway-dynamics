@@ -895,50 +895,92 @@ app.get('/api/requests/:id', auth, async (req, res) => {
 });
 
 // Обновить заявку (с валидацией и уведомлениями)
-// Push saved request fields (including notes) to Doorium. Never throws.
-async function bridgeAutoSyncToDoorium(updated) {
-    if (!(updated && updated.external_id && updated.external_system === 'doorium' && DOORIUM_API_URL && DOORIUM_API_KEY)) return;
-    {
-      try {
-        const syncPayload = {
-          source_id: updated.id,
-          source_number: updated.number,
-          status: statusToDoorium[updated.status] || updated.status,
-          agreed_date: updated.agreed_date || null,
-          amount: updated.amount || null,
-          status_comment: updated.status_comment || null,
-          notes: updated.notes || null,
-          work_description: updated.work_description || null,
-          client_name: updated.client_name || null,
-          client_phone: updated.client_phone || null,
-          client_address: updated.client_address || null,
-          city: updated.city || null,
-          extra_name: updated.extra_name || null,
-          extra_phone: updated.extra_phone || null,
-          interior_doors: updated.interior_doors ?? null,
-          entrance_doors: updated.entrance_doors ?? null,
-          partitions: updated.partitions ?? null,
-          photos: updated.photos || null,
-        };
-        const syncRes = await fetch(`${DOORIUM_API_URL}/api/bridge/update/${updated.external_id}`, {
-          method: 'PUT',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Bridge-Key': DOORIUM_API_KEY,
-          },
-          body: JSON.stringify(syncPayload),
-        });
-        if (!syncRes.ok) {
-          const errBody = await syncRes.text();
-          console.error(`bridge auto-sync failed [${syncRes.status}]:`, errBody);
-        } else {
-          console.log(`bridge auto-sync OK for request ${updated.number} → Doorium ${updated.external_id}`);
-        }
-      } catch (syncErr) {
-        console.error('bridge auto-sync error:', syncErr.message);
-      }
+// Общий набор полей моста. Номера заявок, партнёры и исполнители остаются локальными.
+const dooriumFields = [
+  'type', 'status', 'status_comment', 'agreed_date', 'closed_at', 'amount', 'notes', 'work_description',
+  'client_name', 'client_phone', 'client_address', 'city', 'extra_name', 'extra_phone', 'photos',
+  'interior_doors', 'entrance_doors', 'partitions', 'entrance_panels', 'baseboard_meters', 'portals', 'penals',
+];
+
+function dooriumPayload(row) {
+  const data = { source_system: 'primedoor', source_id: row.id, source_number: row.number };
+  for (const key of dooriumFields) {
+    if (row[key] !== undefined) data[key] = row[key];
+  }
+  // pg читает DATE как местную полночь. Сериализация в UTC сдвинула бы день выезда.
+  if (data.agreed_date instanceof Date) {
+    const date = data.agreed_date;
+    data.agreed_date = new Date(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate())).toISOString().slice(0, 10);
+  }
+  data.status = statusToDoorium[row.status] || row.status;
+  return data;
+}
+
+// Повторная доставка, ручная сверка и автообновление используют одинаковые правила.
+// Отсутствующее поле не меняем. Явные 0, пустые строки и null не теряем.
+async function applyDooriumUpdate(requestId, data) {
+  const saved = await withTx(async (db) => {
+    const { rows: [before] } = await db.query(
+      "SELECT * FROM requests WHERE id = $1 AND external_system = 'doorium' FOR UPDATE", [requestId]
+    );
+    if (!before || (data.source_id && before.external_id !== data.source_id)) return null;
+    const updates = {};
+    for (const key of dooriumFields) {
+      if (data[key] !== undefined) updates[key] = data[key];
+    }
+    if (updates.status) updates.status = statusFromDoorium[updates.status] || updates.status;
+    else delete updates.status;
+    if (updates.client_phone !== undefined) updates.client_phone = normalizePhone(updates.client_phone);
+    if (updates.extra_phone !== undefined) updates.extra_phone = normalizePhone(updates.extra_phone);
+    if (updates.client_address === null) updates.client_address = '';
+    if (updates.photos !== undefined) updates.photos = JSON.stringify(updates.photos ?? []);
+    if (updates.status && updates.status !== before.status) {
+      if (updates.status === 'closed') updates.closed_at ??= new Date().toISOString();
+      else if (before.status === 'closed') updates.closed_at = null;
     }
 
+    const values = [requestId];
+    const fields = [], changes = [];
+    for (const [key, value] of Object.entries(updates)) {
+      const param = '$' + values.push(value) + (key === 'photos' ? '::jsonb' : '');
+      fields.push(`${key} = ${param}`);
+      changes.push(`${key} IS DISTINCT FROM ${param}`);
+    }
+    if (!fields.length) return { before, after: before };
+    // Дубликат не меняет версию заявки и не ломает отложенный отчёт с телефона.
+    const { rows } = await db.query(
+      `UPDATE requests SET ${fields.join(', ')}, updated_at = NOW()
+       WHERE id = $1 AND (${changes.join(' OR ')}) RETURNING *`, values
+    );
+    return { before, after: rows[0] || before };
+  });
+  if (saved && saved.before.status !== saved.after.status) {
+    try {
+      push.dispatch(requestUpdateEvents(saved.before, saved.after, 'bridge', { status: statusLabels, type: typeLabels }));
+    } catch (err) {
+      console.error('Bridge status push error:', err.message);
+    }
+  }
+  return saved?.after || null;
+}
+
+// Push saved request fields (including notes) to Doorium. Never throws.
+async function bridgeAutoSyncToDoorium(updated) {
+  if (!(updated && updated.external_id && updated.external_system === 'doorium' && DOORIUM_API_URL && DOORIUM_API_KEY)) return;
+  try {
+    const response = await fetch(`${DOORIUM_API_URL}/api/bridge/update/${updated.external_id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', 'X-Bridge-Key': DOORIUM_API_KEY },
+      body: JSON.stringify(dooriumPayload(updated)),
+    });
+    const result = await response.json().catch(() => null);
+    if (!response.ok || result?.blocked || result?.error || result?.id !== updated.external_id) {
+      throw new Error(`Doorium did not confirm the update (HTTP ${response.status})`);
+    }
+    console.log(`bridge auto-sync OK for request ${updated.number} → Doorium ${updated.external_id}`);
+  } catch (err) {
+    console.error('bridge auto-sync error:', err.message);
+  }
 }
 
 app.put('/api/requests/:id', auth, idem, async (req, res) => {
@@ -1146,6 +1188,7 @@ app.get('/api/requests/:id/comments', auth, async (req, res) => {
       id: r.id,
       request_id: r.request_id,
       author_id: r.author_id,
+      is_external: !!r.external_system,
       author_name: r.user_name || r.author_name || 'Без имени',
       author_role: r.user_role || r.author_role || null,
       stage: r.stage,
@@ -1186,6 +1229,7 @@ app.post('/api/requests/:id/comments', auth, idem, async (req, res) => {
     if (out.fail) return sendFail(req, res, out.fail);
     // Только после COMMIT. Повтор с тем же ключом возвращает ответ в idem, не заходя сюда.
     try {
+      commentsBridge.kick();
       push.dispatch(commentCreatedEvents(out.request, out.comment));
     } catch (err) {
       // Сбой подготовки рассылки не превращает уже сохранённый комментарий в ошибку.
@@ -1204,6 +1248,7 @@ async function lockCommentForWrite(db, req, deniedText) {
   const { rows: found } = await db.query('SELECT * FROM request_comments WHERE id = $1 FOR UPDATE', [req.params.commentId]);
   if (!found.length) return fail(404, { error: 'Комментарий не найден' });
   const comment = found[0];
+  if (comment.external_system) return fail(409, { error: 'Измените комментарий в исходной CRM' });
   const isOwner = comment.author_id && comment.author_id === req.user.id;
   if (!isOwner && !['admin', 'manager'].includes(req.user.role)) return fail(403, { error: deniedText });
   if (['measurer', 'installer'].includes(req.user.role)) {
@@ -1223,6 +1268,7 @@ app.put('/api/comments/:commentId', auth, idem, async (req, res) => {
       const locked = await lockCommentForWrite(db, req, 'Можно редактировать только свои комментарии');
       if (locked.fail) return locked;
       const text = typeof req.body.text === 'string' ? req.body.text.trim() : '';
+      if (text.length > 5000) return fail(400, { error: 'Комментарий слишком длинный' });
       if (!text) return fail(400, { error: 'Комментарий пустой' });
       const stage = commentStage(req.user.role, req.body.stage, locked.comment.stage);
       if (!stage) return fail(403, { error: 'Комментарий к этому этапу вам недоступен', code: 'stage_forbidden' });
@@ -1233,6 +1279,7 @@ app.put('/api/comments/:commentId', auth, idem, async (req, res) => {
       return { row: rows[0] };
     });
     if (out.fail) return sendFail(req, res, out.fail);
+    commentsBridge.kick();
     res.json(out.row);
   } catch (err) {
     console.error('Update comment error:', err);
@@ -1250,6 +1297,7 @@ app.delete('/api/comments/:commentId', auth, idem, async (req, res) => {
       return {};
     });
     if (out.fail) return sendFail(req, res, out.fail);
+    commentsBridge.kick();
     res.json({ success: true });
   } catch (err) {
     console.error('Delete comment error:', err);
@@ -1817,6 +1865,14 @@ const bridgeAuth = (req, res, next) => {
   next();
 };
 
+// Комментарии к связанным заявкам. Очередь создаётся в транзакции изменения комментария.
+const commentsBridge = require('./bridgeComments').createBridge({
+  pool, local: 'primedoor', remote: 'doorium', url: DOORIUM_API_URL, key: DOORIUM_API_KEY,
+  notify: (request, comment) => push.dispatch(commentCreatedEvents(request, comment)),
+});
+commentsBridge.start().catch(err => console.error('Bridge comments unavailable:', err.message));
+app.post('/api/bridge/comments', bridgeAuth, commentsBridge.handle);
+
 // Send request to Doorium (admin clicks "В Doorium")
 app.post('/api/bridge/send/:id', auth, async (req, res) => {
   if (!['admin', 'manager'].includes(req.user.role)) {
@@ -1831,28 +1887,7 @@ app.post('/api/bridge/send/:id', auth, async (req, res) => {
     const r = rows[0];
     if (r.external_id) return res.status(400).json({ error: 'Заявка уже передана в Doorium' });
 
-    const payload = {
-      source_system: 'primedoor',
-      source_id: r.id,
-      source_number: r.number,
-      type: r.type,
-      status: statusToDoorium[r.status] || r.status,
-      client_name: r.client_name,
-      client_phone: r.client_phone,
-      client_address: r.client_address,
-      city: r.city,
-      extra_name: r.extra_name,
-      extra_phone: r.extra_phone,
-      work_description: r.work_description,
-      notes: r.notes,
-      agreed_date: r.agreed_date,
-      interior_doors: r.interior_doors,
-      entrance_doors: r.entrance_doors,
-      partitions: r.partitions,
-      amount: r.amount,
-      photos: r.photos,
-    };
-
+    const payload = dooriumPayload(r);
     const response = await fetch(`${DOORIUM_API_URL}/api/bridge/receive`, {
       method: 'POST',
       headers: {
@@ -1865,6 +1900,9 @@ app.post('/api/bridge/send/:id', auth, async (req, res) => {
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || `Doorium returned ${response.status}`);
 
+    if (result.blocked || !(result.id || result.external_id)) {
+      return res.status(409).json({ error: 'Doorium не подтвердил передачу заявки' });
+    }
     // Save external_id
     await pool.query(
       'UPDATE requests SET external_id = $1, external_system = $2, updated_at = NOW() WHERE id = $3',
@@ -1872,6 +1910,7 @@ app.post('/api/bridge/send/:id', auth, async (req, res) => {
     );
 
     const updated = await pool.query('SELECT * FROM requests WHERE id = $1', [r.id]);
+    commentsBridge.replay(r.id).catch(err => console.error('Bridge comments replay:', err.message));
     res.json(updated.rows[0]);
   } catch (err) {
     console.error('Bridge send error:', err);
@@ -1903,45 +1942,13 @@ app.post('/api/bridge/sync/:id', auth, async (req, res) => {
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || `Doorium returned ${response.status}`);
 
-    const updates = [];
-    const params = [];
-    let idx = 1;
-
-    // Map status
-    if (result.status) {
-      const mapped = statusFromDoorium[result.status] || result.status;
-      updates.push(`status = $${idx++}`);
-      params.push(mapped);
+    if (!result?.status || result.blocked || result.error) {
+      return res.status(502).json({ error: 'Doorium не вернул статус заявки' });
     }
-    // Map agreed_date
-    if (result.agreed_date !== undefined) {
-      updates.push(`agreed_date = $${idx++}`);
-      params.push(result.agreed_date);
-    }
-    // Map amount
-    if (result.amount !== undefined) {
-      updates.push(`amount = $${idx++}`);
-      params.push(result.amount);
-    }
-    // Map status_comment
-    if (result.status_comment) {
-      updates.push(`status_comment = $${idx++}`);
-      params.push(result.status_comment);
-    }
-    // Map notes (absent = keep current; '' or null = save as is)
-    if (result.notes !== undefined) {
-      updates.push(`notes = $${idx++}`);
-      params.push(result.notes);
-    }
-
-    if (updates.length > 0) {
-      updates.push(`updated_at = NOW()`);
-      params.push(r.id);
-      await pool.query(`UPDATE requests SET ${updates.join(', ')} WHERE id = $${idx}`, params);
-    }
-
-    const updated = await pool.query('SELECT * FROM requests WHERE id = $1', [r.id]);
-    res.json(updated.rows[0]);
+    const updated = await applyDooriumUpdate(r.id, result);
+    if (!updated) return res.status(404).json({ error: 'Связанная заявка не найдена' });
+    commentsBridge.replay(r.id).catch(err => console.error('Bridge comments replay:', err.message));
+    res.json(requestForRole(req.user, updated));
   } catch (err) {
     console.error('Bridge sync error:', err);
     res.status(500).json({ error: err.message || 'Ошибка синхронизации' });
@@ -1952,16 +1959,11 @@ app.post('/api/bridge/sync/:id', auth, async (req, res) => {
 app.post('/api/bridge/receive', bridgeAuth, async (req, res) => {
   try {
     const {
-      source_system, source_id, source_number,
-      type, status, client_name, client_phone: rawPhone,
-      client_address, city, extra_name, extra_phone: rawExtraPhone,
-      work_description, notes, agreed_date,
-      interior_doors, entrance_doors, partitions, amount, photos,
+      source_system, source_id, type, status, status_comment, client_name, client_phone: rawPhone,
+      client_address, city, extra_name, extra_phone: rawExtraPhone, work_description, notes, agreed_date,
+      interior_doors, entrance_doors, partitions, entrance_panels, baseboard_meters, portals, penals,
+      amount, photos, closed_at,
     } = req.body;
-
-    if (!client_name || !rawPhone) {
-      return res.status(400).json({ error: 'client_name and client_phone required' });
-    }
 
     // Check bridge_rejected blacklist
     if (source_id && source_system) {
@@ -1975,9 +1977,6 @@ app.post('/api/bridge/receive', bridgeAuth, async (req, res) => {
       }
     }
 
-    const client_phone = normalizePhone(rawPhone) || rawPhone;
-    const extra_phone = rawExtraPhone ? (normalizePhone(rawExtraPhone) || rawExtraPhone) : null;
-
     // Check if already received (by source_id + source_system)
     if (source_id && source_system) {
       const existing = await pool.query(
@@ -1985,18 +1984,17 @@ app.post('/api/bridge/receive', bridgeAuth, async (req, res) => {
         [source_id, source_system]
       );
       if (existing.rows.length > 0) {
-        // Update existing request instead of creating duplicate
-        const existingId = existing.rows[0].id;
-        const mappedStatus = statusFromDoorium[status] || status || 'new';
-        await pool.query(
-          `UPDATE requests SET status = $1, agreed_date = $2, amount = $3, 
-           status_comment = $4, notes = CASE WHEN $7::boolean THEN $5 ELSE notes END, updated_at = NOW() WHERE id = $6`,
-          [mappedStatus, agreed_date || null, amount || null, null, notes === undefined ? null : notes, existingId, notes !== undefined]
-        );
-        const updated = await pool.query('SELECT * FROM requests WHERE id = $1', [existingId]);
-        return res.json({ id: existingId, number: updated.rows[0].number, updated: true });
+        const updated = await applyDooriumUpdate(existing.rows[0].id, req.body);
+        if (!updated) return res.status(404).json({ error: 'Связанная заявка не найдена' });
+        return res.json({ id: updated.id, number: updated.number, updated: true });
       }
     }
+
+    if (!client_name || !rawPhone) {
+      return res.status(400).json({ error: 'client_name and client_phone required' });
+    }
+    const client_phone = normalizePhone(rawPhone);
+    const extra_phone = normalizePhone(rawExtraPhone) ?? null;
 
     // Generate new request number
     const countResult = await pool.query(
@@ -2024,20 +2022,27 @@ app.post('/api/bridge/receive', bridgeAuth, async (req, res) => {
       `INSERT INTO requests (number, client_name, client_phone, client_address, city, type, 
        work_description, extra_name, extra_phone, source, photos, status, notes,
        agreed_date, interior_doors, entrance_doors, partitions, amount,
-       external_id, external_system, partner_id)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21) RETURNING *`,
+       external_id, external_system, partner_id, status_comment, entrance_panels, baseboard_meters, portals, penals, closed_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21,
+               $22, $23, $24, $25, $26, $27) RETURNING *`,
       [
-        number, client_name, client_phone, client_address || null, city || null,
-        type || 'installation', work_description || null, extra_name || null, extra_phone,
-        autoPartnerId ? 'partner' : 'site', photos ? JSON.stringify(photos) : '[]', mappedStatus, notes ?? null,
-        agreed_date || null, interior_doors || null, entrance_doors || null, partitions || null,
-        amount || null, source_id || null, source_system || null, autoPartnerId,
+        number, client_name, client_phone, client_address ?? '', city ?? null,
+        type || 'installation', work_description ?? null, extra_name ?? null, extra_phone,
+        autoPartnerId ? 'partner' : 'site', JSON.stringify(photos ?? []), mappedStatus, notes ?? null,
+        agreed_date ?? null, interior_doors ?? null, entrance_doors ?? null, partitions ?? null,
+        amount ?? null, source_id || null, source_system || null, autoPartnerId, status_comment ?? null,
+        entrance_panels ?? null, baseboard_meters ?? null, portals ?? null, penals ?? null,
+        mappedStatus === 'closed' ? (closed_at ?? new Date().toISOString()) : null,
       ]
     );
 
     // Notify managers about incoming bridge request
     const sysLabel = source_system ? ` из ${source_system.charAt(0).toUpperCase() + source_system.slice(1)}` : '';
-    push.dispatch([{ roles: ['admin', 'manager'], event: 'request_created', title: `Входящая заявка${sysLabel}`, body: `${number} — ${client_name}, ${client_address || '—'}`, url: `/admin/requests?search=${encodeURIComponent(number)}`, request_id: rows[0].id, request_number: number }]);
+    try {
+      push.dispatch([{ roles: ['admin', 'manager'], event: 'request_created', title: `Входящая заявка${sysLabel}`, body: `${number} — ${client_name}, ${client_address || '—'}`, url: `/admin/requests?search=${encodeURIComponent(number)}`, request_id: rows[0].id, request_number: number }]);
+    } catch (err) {
+      console.error('Bridge create push error:', err.message);
+    }
 
     res.json({ id: rows[0].id, number: rows[0].number, created: true });
   } catch (err) {
@@ -2049,29 +2054,13 @@ app.post('/api/bridge/receive', bridgeAuth, async (req, res) => {
 // Return status of a request to external system (Doorium calls this to sync)
 app.get('/api/bridge/status/:externalId', bridgeAuth, async (req, res) => {
   try {
-    // externalId here is OUR request id (we are the source)
-    const { rows } = await pool.query('SELECT * FROM requests WHERE id = $1', [req.params.externalId]);
-    if (!rows.length) {
-      // Try by external_id
-      const alt = await pool.query('SELECT * FROM requests WHERE external_id = $1', [req.params.externalId]);
-      if (!alt.rows.length) return res.status(404).json({ error: 'Request not found' });
-      const r = alt.rows[0];
-      return res.json({
-        status: statusToDoorium[r.status] || r.status,
-        agreed_date: r.agreed_date,
-        amount: r.amount,
-        status_comment: r.status_comment,
-        notes: r.notes,
-      });
-    }
-    const r = rows[0];
-    res.json({
-      status: statusToDoorium[r.status] || r.status,
-      agreed_date: r.agreed_date,
-      amount: r.amount,
-      status_comment: r.status_comment,
-      notes: r.notes,
-    });
+    const { rows } = await pool.query(
+      `SELECT * FROM requests WHERE external_system = 'doorium' AND external_id IS NOT NULL
+       AND (id::text = $1 OR external_id = $1) ORDER BY (id::text = $1) DESC LIMIT 1`,
+      [req.params.externalId]
+    );
+    if (!rows.length) return res.status(404).json({ error: 'Request not found' });
+    res.json(dooriumPayload(rows[0]));
   } catch (err) {
     console.error('Bridge status error:', err);
     res.status(500).json({ error: err.message });
@@ -2082,89 +2071,22 @@ app.get('/api/bridge/status/:externalId', bridgeAuth, async (req, res) => {
 app.put('/api/bridge/update/:id', bridgeAuth, async (req, res) => {
   try {
     const externalId = req.params.id;
-    const { status, agreed_date, amount, status_comment, notes, work_description, source_id, source_number,
-            client_name, client_phone, client_address, city, extra_name, extra_phone,
-            interior_doors, entrance_doors, partitions, photos } = req.body;
-
-    // Check bridge_rejected blacklist first
     const rejected = await pool.query(
-      'SELECT 1 FROM bridge_rejected WHERE external_id = $1',
-      [externalId]
+      "SELECT 1 FROM bridge_rejected WHERE external_system = 'doorium' AND external_id IN ($1, $2)",
+      [externalId, req.body.source_id || null]
     );
-    if (rejected.rows.length > 0) {
-      console.log(`Bridge update BLOCKED (blacklisted): ${externalId}`);
-      return res.json({ blocked: true, reason: 'rejected', external_id: externalId });
+    if (rejected.rows.length) {
+      return res.status(409).json({ blocked: true, reason: 'rejected', external_id: externalId });
     }
 
-    // Find our request by external_id (their id) or by our id (if they sent source_id)
-    let row;
-    const byExt = await pool.query('SELECT * FROM requests WHERE external_id = $1', [externalId]);
-    if (byExt.rows.length) {
-      row = byExt.rows[0];
-    } else {
-      // Maybe externalId is our own id (we are the source)
-      const byId = await pool.query('SELECT * FROM requests WHERE id = $1 AND external_system IS NOT NULL', [externalId]);
-      if (byId.rows.length) row = byId.rows[0];
-    }
-
-    if (!row) return res.status(404).json({ error: 'Request not found' });
-
-    const updates = {};
-    if (status) {
-      const mapped = statusFromDoorium[status] || status;
-      if (mapped !== row.status) updates.status = mapped;
-    }
-    if (agreed_date !== undefined && agreed_date !== row.agreed_date) updates.agreed_date = agreed_date;
-    if (amount !== undefined && amount !== row.amount) updates.amount = amount;
-    if (status_comment !== undefined) updates.status_comment = status_comment;
-    if (notes !== undefined) updates.notes = notes;
-    if (work_description !== undefined) updates.work_description = work_description;
-    if (client_name !== undefined && client_name !== row.client_name) updates.client_name = client_name;
-    if (client_phone !== undefined && client_phone !== row.client_phone) updates.client_phone = client_phone;
-    if (client_address !== undefined && client_address !== row.client_address) updates.client_address = client_address;
-    if (city !== undefined && city !== row.city) updates.city = city;
-    if (extra_name !== undefined) updates.extra_name = extra_name;
-    if (extra_phone !== undefined) updates.extra_phone = extra_phone;
-    if (interior_doors !== undefined) updates.interior_doors = interior_doors;
-    if (entrance_doors !== undefined) updates.entrance_doors = entrance_doors;
-    if (partitions !== undefined) updates.partitions = partitions;
-    if (photos !== undefined) updates.photos = photos;
-
-    // Auto-set closed_at
-    if (updates.status === 'closed' && row.status !== 'closed') {
-      updates.closed_at = new Date().toISOString();
-    }
-    if (updates.status && updates.status !== 'closed' && row.status === 'closed') {
-      updates.closed_at = null;
-    }
-
-    if (Object.keys(updates).length === 0) {
-      return res.json({ message: 'No changes', id: row.id });
-    }
-
-    const fields = [];
-    const values = [];
-    let idx = 1;
-    for (const [key, value] of Object.entries(updates)) {
-      if (key === 'photos') {
-        fields.push(`${key} = $${idx}::jsonb`);
-        values.push(JSON.stringify(value));
-      } else {
-        fields.push(`${key} = $${idx}`);
-        values.push(value);
-      }
-      idx++;
-    }
-    fields.push(`updated_at = NOW()`);
-    values.push(row.id);
-
-    const result = await pool.query(
-      `UPDATE requests SET ${fields.join(', ')} WHERE id = $${idx} RETURNING *`,
-      values
+    const { rows } = await pool.query(
+      `SELECT id FROM requests WHERE external_system = 'doorium' AND external_id IS NOT NULL
+       AND (id::text = $1 OR external_id = $1) ORDER BY (id::text = $1) DESC LIMIT 1`, [externalId]
     );
-
-    console.log(`Bridge update received for ${row.number}: ${JSON.stringify(updates)}`);
-    res.json({ id: result.rows[0].id, number: result.rows[0].number, updated: true });
+    if (!rows.length) return res.status(404).json({ error: 'Request not found' });
+    const updated = await applyDooriumUpdate(rows[0].id, req.body);
+    if (!updated) return res.status(404).json({ error: 'Request not found' });
+    res.json({ id: updated.id, number: updated.number, updated: true });
   } catch (err) {
     console.error('Bridge update error:', err);
     res.status(500).json({ error: err.message });

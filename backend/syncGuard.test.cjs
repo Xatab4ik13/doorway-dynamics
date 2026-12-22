@@ -253,6 +253,7 @@ function commentEndpoint(dispatchError = false) {
       if (!result.fail) calls.push('commit');
       return result;
     },
+    commentsBridge: { kick() { assert.equal(calls.at(-1), 'commit'); } },
     push: {
       dispatch(events) {
         calls.push(events);
